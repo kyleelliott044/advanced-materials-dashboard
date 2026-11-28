@@ -16,6 +16,14 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 try:
+    from ddgs import DDGS
+except ImportError:
+    try:
+        from duckduckgo_search import DDGS
+    except ImportError:
+        DDGS = None
+
+try:
     from ai_usage_logger import record_ai_usage
 except ImportError:
     from pipeline.ai_usage_logger import record_ai_usage
@@ -24,33 +32,59 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "")
-BATCH_LIMIT = int(os.environ.get("CATALOG_BATCH_LIMIT", "10"))
+BATCH_LIMIT = int(os.environ.get("CATALOG_BATCH_LIMIT", "15"))
 MAX_PAGES_PER_COMPANY = int(os.environ.get("MAX_PAGES_PER_COMPANY", "14"))
 
 HTTP_HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate",
+    "Upgrade-Insecure-Requests": "1",
 }
 
-# URL path patterns likely to contain product catalogs
+# Verified product catalog entry points for companies with divisional domains or complex paths
+SEED_CATALOG_URLS: Dict[str, List[str]] = {
+    "MMM": [
+        "https://www.3m.com/3M/en_US/p/c/advanced-materials/",
+    ],
+    "LIN": [
+        "https://www.linde-amt.com/en/atomization",
+    ],
+    "AI.PA": [
+        "https://electronics.airliquide.com/alohatm",
+        "https://electronics.airliquide.com/voltaixtm",
+        "https://electronics.airliquide.com/offer-brands/our-brands/subleemtm",
+    ],
+    "GLW": [
+        "https://www.corning.com/worldwide/en/products/advanced-optics/product-materials/optical-materials.html",
+        "https://www.corning.com/au/en/products/advanced-optics/resources/product-information.html",
+        "https://www.corning.com/emea/en/products/advanced-optics/product-materials/specialty-glass-and-glass-ceramics/resources.html",
+    ],
+    "1303.TW": [
+        "https://www.npc.com.tw/j2npc/enus/prodcate/Electronic%20Material",
+    ],
+}
+
+# URL path or subdomain patterns likely to contain product catalogs
 PRODUCT_URL_INCLUDE_RE = re.compile(
-    r"/(products?|materials?|solutions?|chemicals?|polymers?|semiconductor|electronics?|metals?|alloys?|ceramics?|coatings?|specialty|advanced|portfolio|catalog|offerings?|business)(/|$|-|_)",
+    r"(^|/)(products?|prodcate|product-materials|materials?|solutions?|chemicals?|polymers?|semiconductor|electronics?|metals?|alloys?|ceramics?|coatings?|specialty|advanced|portfolio|catalog|offerings?|offer-brands|our-brands|business|gases|optical|optics|glass|display|atomization|p/c)(/|$|-|_|\.|\?|%20)",
     re.IGNORECASE,
 )
 
 # URL path patterns to strictly ignore
 PRODUCT_URL_EXCLUDE_RE = re.compile(
-    r"/(investor|ir|news|press|media|career|jobs?|about|sustainability|esg|contact|legal|privacy|cookie|login|cart|support|faq|events?|blog)(/|$|-|_)",
+    r"/(investor|ir|news|press|media|career|jobs?|about|sustainability|esg|contact|legal|privacy|cookie|login|cart|support|faq|events?|blog|stories|insights|whitepaper|webinar)(/|$|-|_)",
     re.IGNORECASE,
 )
 
 # Reject generic segment umbrellas that are not specific physical materials
 _UMBRELLA_ADJ = (
     r"(?:advanced|specialty|functional|performance|electronic|engineered|"
-    r"industrial|chemical|semiconductor|high[- ]purity|composite|critical)"
+    r"industrial|chemical|semiconductor|high[- ]purity|composite|critical|metallic)"
 )
 VAGUE_UMBRELLA_PRODUCT_RE = re.compile(
     rf"^\s*(?:[a-z0-9\-&/\s]{{0,30}}\s+)?{_UMBRELLA_ADJ}"
@@ -184,7 +218,7 @@ def mint_or_get_t2_material(
 
 
 # ---------------------------------------------------------------------------
-# Stage 1 & 2: Official Product Page Discovery + Depth-2 HTML Scraper
+# Stage 1 & 2: Multi-Strategy Product Hub Discovery + Depth-2 Scraper
 # ---------------------------------------------------------------------------
 
 def _get_company_domain(ticker: str) -> Optional[str]:
@@ -199,64 +233,113 @@ def _get_company_domain(ticker: str) -> Optional[str]:
     return None
 
 
-def _is_same_domain(url: str, domain: str) -> bool:
+def _allowed_domains(primary_domain: str, seed_urls: Optional[List[str]] = None) -> Set[str]:
+    domains = {primary_domain.lower().lstrip("www.")}
+    for u in seed_urls or []:
+        host = urlparse(u).netloc.lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if host:
+            domains.add(host)
+            parts = host.split(".")
+            if len(parts) > 2:
+                domains.add(".".join(parts[-2:]))
+    return domains
+
+
+def _matches_allowed_domain(url: str, allowed_domains: Set[str]) -> bool:
     host = urlparse(url).netloc.lower()
     if host.startswith("www."):
         host = host[4:]
-    return host == domain or host.endswith(f".{domain}")
+    return any(host == d or host.endswith(f".{d}") for d in allowed_domains)
 
 
-def _discover_from_sitemap(domain: str) -> List[str]:
+def _is_english_or_neutral_url(url: str) -> bool:
+    path = urlparse(url).path.lower()
+    non_en = re.search(r"/(de|fr|ja|jp|zh|cn|es|pt|ko|kr|it|ru|ar|nl|sv|pl|tr)(-[a-z]{2})?(/|$)", path)
+    return non_en is None
+
+
+def _discover_from_robots_and_sitemaps(domain: str) -> List[str]:
+    allowed = _allowed_domains(domain)
+    sitemap_urls: List[str] = []
+    for base in (f"https://www.{domain}", f"https://{domain}"):
+        try:
+            r = requests.get(f"{base}/robots.txt", headers=HTTP_HEADERS, timeout=10)
+            if r.status_code == 200 and "sitemap:" in r.text.lower():
+                for line in r.text.splitlines():
+                    if line.lower().startswith("sitemap:"):
+                        sm = line.split(":", 1)[1].strip()
+                        if sm:
+                            sitemap_urls.append(sm)
+                if sitemap_urls:
+                    break
+        except Exception:
+            continue
+
+    if not sitemap_urls:
+        sitemap_urls = [f"https://www.{domain}/sitemap.xml", f"https://{domain}/sitemap.xml"]
+
     found: List[str] = []
-    for proto in ("https", "http"):
-        sm_url = f"{proto}://{domain}/sitemap.xml"
+    visited_sm: Set[str] = set()
+    queue = list(dict.fromkeys(sitemap_urls))
+
+    while queue and len(visited_sm) < 8 and len(found) < 40:
+        sm_url = queue.pop(0)
+        if sm_url in visited_sm:
+            continue
+        visited_sm.add(sm_url)
         try:
             resp = requests.get(sm_url, headers=HTTP_HEADERS, timeout=12)
             if resp.status_code != 200 or "<loc>" not in resp.text:
                 continue
             locs = re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", resp.text, re.IGNORECASE)
-            # Handle sitemap index files
-            sub_sitemaps = [u for u in locs if "sitemap" in u.lower() and u.endswith(".xml")][:4]
-            for sub in sub_sitemaps:
-                try:
-                    s_resp = requests.get(sub, headers=HTTP_HEADERS, timeout=10)
-                    if s_resp.status_code == 200:
-                        locs.extend(re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", s_resp.text, re.IGNORECASE))
-                except Exception:
-                    continue
-
             for u in locs:
+                low = u.lower()
+                if low.endswith(".xml") or "sitemap" in low:
+                    if any(k in low for k in ("product", "en", "us", "page", "index", "sitemap")) and u not in visited_sm:
+                        queue.append(u)
+                    continue
                 path = urlparse(u).path
                 if (
-                    _is_same_domain(u, domain)
+                    _matches_allowed_domain(u, allowed)
+                    and _is_english_or_neutral_url(u)
                     and PRODUCT_URL_INCLUDE_RE.search(path)
                     and not PRODUCT_URL_EXCLUDE_RE.search(path)
-                    and not u.lower().endswith((".pdf", ".jpg", ".png", ".xml"))
+                    and not low.endswith((".pdf", ".jpg", ".png", ".jpeg", ".svg"))
                 ):
                     found.append(u.split("#")[0].rstrip("/"))
-            if found:
-                break
         except Exception:
             continue
+
     return list(dict.fromkeys(found))
 
 
 def _discover_from_homepage(domain: str) -> List[str]:
+    allowed = _allowed_domains(domain)
     found: List[str] = []
     for base in (f"https://www.{domain}", f"https://{domain}"):
         try:
-            resp = requests.get(base, headers=HTTP_HEADERS, timeout=15)
+            resp = requests.get(base, headers=HTTP_HEADERS, timeout=15, allow_redirects=True)
             if resp.status_code != 200:
                 continue
+            final_base = resp.url
             soup = BeautifulSoup(resp.text, "html.parser")
             for a in soup.find_all("a", href=True):
-                href = urljoin(base, a["href"]).split("#")[0].rstrip("/")
-                path = urlparse(href).path
+                href = urljoin(final_base, a["href"]).split("#")[0].rstrip("/")
+                parsed = urlparse(href)
+                path = parsed.path
+                sub_host = parsed.netloc.lower()
                 label = a.get_text(" ", strip=True)
                 if (
-                    _is_same_domain(href, domain)
-                    and (PRODUCT_URL_INCLUDE_RE.search(path) or PRODUCT_URL_INCLUDE_RE.search(f"/{label}/"))
+                    _matches_allowed_domain(href, allowed)
+                    and _is_english_or_neutral_url(href)
                     and not PRODUCT_URL_EXCLUDE_RE.search(path)
+                    and (
+                        PRODUCT_URL_INCLUDE_RE.search(path)
+                        or PRODUCT_URL_INCLUDE_RE.search(f"/{label}/")
+                        or PRODUCT_URL_INCLUDE_RE.search(sub_host)
+                    )
                 ):
                     found.append(href)
             if found:
@@ -266,80 +349,143 @@ def _discover_from_homepage(domain: str) -> List[str]:
     return list(dict.fromkeys(found))
 
 
-def _discover_from_serper(company_name: str, domain: str) -> List[str]:
-    if not SERPER_API_KEY:
-        return []
-    try:
-        resp = requests.post(
-            "https://google.serper.dev/search",
-            headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
-            json={
-                "q": f'site:{domain} ("advanced materials" OR "electronic materials" OR "specialty" OR products)',
-                "num": 8,
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        urls = []
-        for item in resp.json().get("organic", []):
-            link = item.get("link", "").split("#")[0].rstrip("/")
-            if link and _is_same_domain(link, domain) and not PRODUCT_URL_EXCLUDE_RE.search(urlparse(link).path):
-                urls.append(link)
-        return list(dict.fromkeys(urls))
-    except Exception:
-        return []
+def _discover_from_search(company_name: str, domain: str) -> List[str]:
+    allowed = _allowed_domains(domain)
+    clean_co = re.sub(
+        r"\b(inc|corp|corporation|plc|co|ltd|kgaa|ag|se|sa|nv|ab)\b\.?",
+        "",
+        company_name,
+        flags=re.IGNORECASE,
+    ).strip()
+    brand_token = re.sub(r"[^a-z0-9]", "", clean_co.split()[0].lower()) if clean_co else ""
+
+    queries = [
+        f'site:{domain} ("advanced materials" OR "electronic materials" OR "specialty" OR products)',
+        f'"{clean_co}" ("advanced materials" OR "electronic materials" OR "specialty chemicals") products',
+    ]
+    urls: List[str] = []
+
+    def _accept_search_url(link: str) -> bool:
+        if not link or link.lower().endswith(".pdf"):
+            return False
+        parsed = urlparse(link)
+        if PRODUCT_URL_EXCLUDE_RE.search(parsed.path) or not _is_english_or_neutral_url(link):
+            return False
+        if _matches_allowed_domain(link, allowed):
+            return True
+        # Allow divisional sister domains like linde-amt.com that include the company brand token
+        host_clean = re.sub(r"[^a-z0-9]", "", parsed.netloc.lower())
+        return bool(brand_token and len(brand_token) >= 4 and brand_token in host_clean)
+
+    if SERPER_API_KEY:
+        for q in queries:
+            try:
+                resp = requests.post(
+                    "https://google.serper.dev/search",
+                    headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
+                    json={"q": q, "num": 10},
+                    timeout=15,
+                )
+                resp.raise_for_status()
+                for item in resp.json().get("organic", []):
+                    link = item.get("link", "").split("#")[0].rstrip("/")
+                    if _accept_search_url(link):
+                        urls.append(link)
+                if len(urls) >= 4:
+                    break
+            except Exception:
+                continue
+
+    if len(urls) < 3 and DDGS is not None:
+        for q in queries:
+            try:
+                with DDGS() as ddgs:
+                    for res in ddgs.text(q, max_results=10):
+                        link = (res.get("href") or "").split("#")[0].rstrip("/")
+                        if _accept_search_url(link):
+                            urls.append(link)
+                if len(urls) >= 4:
+                    break
+                time.sleep(1.0)
+            except Exception:
+                continue
+
+    return list(dict.fromkeys(urls))
 
 
 def discover_product_hubs(conn, ticker: str, company_name: str) -> Tuple[Optional[str], List[str]]:
+    if ticker in SEED_CATALOG_URLS:
+        seeded = SEED_CATALOG_URLS[ticker]
+        seed_domain = urlparse(seeded[0]).netloc.lower().lstrip("www.")
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO company_product_sources (ticker, domain, catalog_urls, last_crawled_at)
+                VALUES (%s, %s, %s::jsonb, NULL)
+                ON CONFLICT (ticker) DO UPDATE SET
+                    domain = EXCLUDED.domain,
+                    catalog_urls = EXCLUDED.catalog_urls;
+                """,
+                (ticker, seed_domain, json.dumps(seeded)),
+            )
+        conn.commit()
+        return seed_domain, seeded
+
     with conn.cursor() as cur:
         cur.execute(
             "SELECT domain, catalog_urls FROM company_product_sources WHERE ticker = %s;",
             (ticker,),
         )
         row = cur.fetchone()
-        if row and row[1]:
+        if row and row[1] and len(row[1]) > 0:
             return row[0], list(row[1])
 
-    domain = _get_company_domain(ticker)
+    domain = (row[0] if row and row[0] else None) or _get_company_domain(ticker)
     if not domain:
         return None, []
 
-    urls = _discover_from_sitemap(domain)
+    urls = _discover_from_robots_and_sitemaps(domain)
     if len(urls) < 3:
         urls = list(dict.fromkeys(urls + _discover_from_homepage(domain)))
-    if len(urls) < 2:
-        urls = list(dict.fromkeys(urls + _discover_from_serper(company_name, domain)))
+    if len(urls) < 3:
+        urls = list(dict.fromkeys(urls + _discover_from_search(company_name, domain)))
 
-    # Prioritize shorter category hub URLs first, then specific product pages
-    urls.sort(key=lambda u: (len(urlparse(u).path.strip("/").split("/")), len(u)))
+    def _hub_score(u: str) -> Tuple[int, int]:
+        p = urlparse(u)
+        segs = [s for s in p.path.strip("/").split("/") if s]
+        has_kw = 0 if PRODUCT_URL_INCLUDE_RE.search(p.path) or PRODUCT_URL_INCLUDE_RE.search(p.netloc) else 1
+        depth_penalty = abs(len(segs) - 2)
+        return (has_kw, depth_penalty)
+
+    urls.sort(key=_hub_score)
     top_hubs = urls[:20]
 
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO company_product_sources (ticker, domain, catalog_urls, last_crawled_at)
-            VALUES (%s, %s, %s::jsonb, NOW())
-            ON CONFLICT (ticker) DO UPDATE SET
-                domain = EXCLUDED.domain,
-                catalog_urls = EXCLUDED.catalog_urls,
-                last_crawled_at = NOW();
-            """,
-            (ticker, domain, json.dumps(top_hubs)),
-        )
-    conn.commit()
+    if top_hubs:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO company_product_sources (ticker, domain, catalog_urls, last_crawled_at)
+                VALUES (%s, %s, %s::jsonb, NULL)
+                ON CONFLICT (ticker) DO UPDATE SET
+                    domain = EXCLUDED.domain,
+                    catalog_urls = EXCLUDED.catalog_urls;
+                """,
+                (ticker, domain, json.dumps(top_hubs)),
+            )
+        conn.commit()
     return domain, top_hubs
 
 
-def _clean_product_html(html: str, page_url: str) -> Tuple[str, List[str]]:
+def _clean_product_html(html: str, page_url: str, allowed_domains: Set[str]) -> Tuple[str, List[str]]:
     soup = BeautifulSoup(html, "html.parser")
     child_links: List[str] = []
-    base_domain = urlparse(page_url).netloc.lower().lstrip("www.")
 
     for a in soup.find_all("a", href=True):
         href = urljoin(page_url, a["href"]).split("#")[0].rstrip("/")
         path = urlparse(href).path
         if (
-            _is_same_domain(href, base_domain)
+            _matches_allowed_domain(href, allowed_domains)
+            and _is_english_or_neutral_url(href)
             and PRODUCT_URL_INCLUDE_RE.search(path)
             and not PRODUCT_URL_EXCLUDE_RE.search(path)
             and not href.lower().endswith((".pdf", ".jpg", ".png", ".zip"))
@@ -365,6 +511,7 @@ def _clean_product_html(html: str, page_url: str) -> Tuple[str, List[str]]:
 
 
 def crawl_company_catalog(domain: str, seed_urls: List[str]) -> str:
+    allowed = _allowed_domains(domain, seed_urls)
     visited: Set[str] = set()
     queue: List[str] = list(seed_urls)
     page_texts: List[str] = []
@@ -375,10 +522,10 @@ def crawl_company_catalog(domain: str, seed_urls: List[str]) -> str:
             continue
         visited.add(url)
         try:
-            resp = requests.get(url, headers=HTTP_HEADERS, timeout=14)
+            resp = requests.get(url, headers=HTTP_HEADERS, timeout=14, allow_redirects=True)
             if resp.status_code != 200 or "text/html" not in resp.headers.get("Content-Type", ""):
                 continue
-            cleaned, children = _clean_product_html(resp.text, url)
+            cleaned, children = _clean_product_html(resp.text, resp.url, allowed)
             if len(cleaned) > 180:
                 page_texts.append(cleaned)
             for child in children:
@@ -400,17 +547,17 @@ class DiscoveredCatalogProduct(BaseModel):
         description="Commercial product name, chemical/material grade, or brand line listed on the webpage."
     )
     canonical_material: str = Field(
-        description="Matched canonical T2 material name from the provided taxonomy list, or a specific Title Case material chemistry/alloy/polymer class if novel. Never an umbrella like 'Advanced Materials'."
+        description="Matched canonical T2 material name from the provided taxonomy list, or a specific Title Case material chemistry/alloy/polymer class if novel (e.g. 'Carbon Fiber and Prepregs', 'Aerogel and Ceramic Thermal Insulation', 'Ultra-High Purity Electronic Gases'). Never an umbrella like 'Advanced Materials' or 'Metallic Materials'."
     )
     material_group: str = Field(
-        description="Material family/group (e.g. 'Wafers and substrates', 'Semiconductor chemicals', 'Fluoropolymers', 'Battery', 'Specialty alloys', 'Technical ceramics')."
+        description="Material family/group (e.g. 'Wafers and substrates', 'Semiconductor chemicals', 'Fluoropolymers', 'Battery', 'Specialty alloys', 'Technical ceramics', 'Aerospace and industrial')."
     )
     is_advanced_material: bool = Field(
-        description="True ONLY if this is an engineered, high-purity, or customer-process-qualified advanced material (T2). False for commodity construction/packaging resins (standard PVC, POVAL, cement), basic industrial commodities, raw ores (T0), or assembled devices/equipment (T3)."
+        description="True ONLY if this is an engineered, high-purity, or customer-process-qualified advanced material (T2), including specialty electronic gases/precursors, optical fibers/glass, structural composites/prepregs, thermal/ablative ceramics, atomized metal powders, copper clad laminates, or engineered alloys. False for commodity construction/packaging resins, raw ores (T0), mechanical hardware (gaskets, O-rings, seals, replacement batteries), or generic segment umbrellas."
     )
     exclusion_reason: Optional[str] = Field(
         default=None,
-        description="If is_advanced_material is False, briefly state why (e.g., 'Commodity construction resin', 'Assembled T3 component', 'Generic segment umbrella').",
+        description="If is_advanced_material is False, briefly state why (e.g., 'Commodity construction resin', 'Mechanical hardware / gasket', 'Generic segment umbrella').",
     )
     performance_spec: Optional[str] = Field(
         default=None,
@@ -548,17 +695,20 @@ def run_catalog_pipeline(conn, force_tickers: Optional[List[str]] = None, dry_ru
         You are an institutional advanced materials analyst auditing the official product catalog pages of {company_name} ({ticker}) | Sub-sector: {sub_sector}.
 
         TASK — TWO-STEP CATALOG AUDIT:
-        1. Scan ALL crawled pages below and list EVERY commercial product, chemical, polymer, alloy, ceramic, wafer, or material line that {company_name} sells (`all_products_found`).
+        1. Scan ALL crawled pages below and list EVERY commercial product, chemical, gas, glass, polymer, alloy, ceramic, wafer, or composite line that {company_name} sells (`all_products_found`).
         2. For each product, strictly evaluate `is_advanced_material`:
-           - Set `is_advanced_material = true` ONLY if it is a **Tier-2 (T2) engineered advanced material**—customer-process-qualified, high-purity, or specialty performance material (e.g., semiconductor wafers, photoresists, CMP slurries, specialty silicones, fluoropolymers, carbon fiber prepregs, cathode/anode battery materials, NdFeB magnets, titanium/nickel superalloys, optical crystals, copper clad laminates).
+           - Set `is_advanced_material = true` ONLY if it is a **Tier-2 (T2) engineered advanced material**—customer-process-qualified, high-purity, or specialty performance material:
+             * Semiconductor wafers, photoresists, CMP slurries, ALD/CVD precursors & ultra-high-purity electronic gases (NF3, SiH4, WF6, HBr, noble gases), specialty silicones, fluoropolymers.
+             * Structural composites, prepregs, ablatives, high-temperature ceramic/aerogel thermal insulation, atomized metal powders, lightning-strike metallic mesh.
+             * Specialty glass, optical fibers, OLED/display substrates, cathode/anode battery materials, NdFeB magnets, titanium/nickel superalloys, copper clad laminates.
            - Set `is_advanced_material = false` for:
-             * Commodity construction, infrastructure, or bulk packaging materials (e.g., standard PVC pipe resin, POVAL/polyvinyl alcohol, cement, basic caustic soda/chlor-alkali, commodity polyethylene) unless explicitly high-purity electronic/battery grade.
+             * Commodity construction, infrastructure, or bulk packaging materials (standard PVC pipe resin, POVAL/polyvinyl alcohol, cement, commodity polyethylene) unless explicitly high-purity electronic/battery grade.
              * Raw ores/metals or unrefined feedstocks (T0/T1 like raw silicon metal, copper ore, bulk methanol).
-             * Finished downstream assemblies, sensors, connectors, batteries, displays, or machinery (T3).
+             * Discrete mechanical hardware, replacement parts, gaskets, O-rings, seals, assembled batteries, connectors, or machinery (T3).
              * Generic category headers (`"Advanced Materials"`, `"Electronic Specialty and Advanced Materials"`).
         3. Match `canonical_material` to an EXACT name from this T2 taxonomy list whenever applicable:
            [{t2_vocab}]
-           If genuinely novel, provide a specific Title Case chemical/material class name (never a vague umbrella).
+           If genuinely novel, provide a specific Title Case chemical/material class name (never a vague umbrella like `"Metallic Materials"` or `"Advanced Materials"`).
         4. Emit ONE entry per canonical material class (combine multiple grades or end-markets into `end_demand` and `performance_spec`).
 
         CRAWLED PRODUCT CATALOG PAGES:
@@ -621,7 +771,6 @@ def run_catalog_pipeline(conn, force_tickers: Optional[List[str]] = None, dry_ru
                     "source_quote": (item.get("source_quote") or clean_prod)[:400],
                 }
             else:
-                # Merge end-demands if multiple grades map to the same canonical T2 material
                 existing_ed = kept_by_mid[mid].get("end_demand") or ""
                 new_ed = item.get("end_demand") or ""
                 if new_ed and new_ed.lower() not in existing_ed.lower():
@@ -683,7 +832,7 @@ def run_catalog_pipeline(conn, force_tickers: Optional[List[str]] = None, dry_ru
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Discover and crawl official advanced materials product pages.")
-    parser.add_argument("--tickers", type=str, default="", help="Comma-separated tickers (e.g., 4063.T,ENTG,ALB).")
+    parser.add_argument("--tickers", type=str, default="", help="Comma-separated tickers (e.g., MMM,LIN,AI.PA,GLW,1303.TW).")
     parser.add_argument("--dry-run", action="store_true", help="Print discovered & filtered products without writing to DB.")
     args = parser.parse_args()
 
