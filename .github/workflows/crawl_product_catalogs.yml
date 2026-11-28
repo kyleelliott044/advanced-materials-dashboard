@@ -1,14 +1,19 @@
-name: "Task: Crawl Official Product Catalogs"
+name: Crawl Official Product Catalogs
 
 on:
   workflow_dispatch:
     inputs:
       tickers:
-        description: "Optional comma-separated tickers (e.g. 4063.T,ENTG,ALB). Leave blank for next batch."
+        description: "Optional comma-separated tickers (e.g. MMM,LIN,AI.PA,GLW,1303.TW). Leave blank for next batch."
         required: false
         default: ""
       dry_run:
-        description: "Dry run (print discovered & filtered products without writing to DB)"
+        description: "Dry run (read-only: print results without writing to DB)"
+        type: boolean
+        required: false
+        default: false
+      refresh:
+        description: "Refresh cached product URLs before crawling"
         type: boolean
         required: false
         default: false
@@ -33,8 +38,9 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install beautifulsoup4 ddgs yfinance google-genai pydantic "psycopg[binary]" requests playwright
+          pip install beautifulsoup4 ddgs tldextract yfinance google-genai pydantic "psycopg[binary]" requests playwright
           playwright install --with-deps chromium
+
       - name: Run Official Product Catalog Crawler
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -49,5 +55,8 @@ jobs:
           fi
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
+          fi
+          if [ "${{ github.event.inputs.refresh }}" = "true" ]; then
+            ARGS="$ARGS --refresh"
           fi
           python pipeline/crawl_product_catalogs.py $ARGS
