@@ -16,6 +16,11 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+try:
     from ddgs import DDGS
 except ImportError:
     try:
@@ -46,7 +51,6 @@ HTTP_HEADERS = {
     "Upgrade-Insecure-Requests": "1",
 }
 
-# Verified product catalog entry points for companies with divisional domains or complex paths
 SEED_CATALOG_URLS: Dict[str, List[str]] = {
     "MMM": [
         "https://www.3m.com/3M/en_US/p/c/advanced-materials/",
@@ -69,19 +73,16 @@ SEED_CATALOG_URLS: Dict[str, List[str]] = {
     ],
 }
 
-# URL path or subdomain patterns likely to contain product catalogs
 PRODUCT_URL_INCLUDE_RE = re.compile(
-    r"(^|/)(products?|prodcate|product-materials|materials?|solutions?|chemicals?|polymers?|semiconductor|electronics?|metals?|alloys?|ceramics?|coatings?|specialty|advanced|portfolio|catalog|offerings?|offer-brands|our-brands|business|gases|optical|optics|glass|display|atomization|p/c)(/|$|-|_|\.|\?|%20)",
+    r"(^|/)(products?|prodcate|product-materials|materials?|solutions?|chemicals?|polymers?|semiconductor|electronics?|metals?|alloys?|ceramics?|coatings?|specialty|advanced|portfolio|catalog|offerings?|offer-brands|our-brands|business|gases|optical|optics|glass|display|atomization|p/c|expertise)(/|$|-|_|\.|\?|%20)",
     re.IGNORECASE,
 )
 
-# URL path patterns to strictly ignore
 PRODUCT_URL_EXCLUDE_RE = re.compile(
     r"/(investor|ir|news|press|media|career|jobs?|about|sustainability|esg|contact|legal|privacy|cookie|login|cart|support|faq|events?|blog|stories|insights|whitepaper|webinar)(/|$|-|_)",
     re.IGNORECASE,
 )
 
-# Reject generic segment umbrellas that are not specific physical materials
 _UMBRELLA_ADJ = (
     r"(?:advanced|specialty|functional|performance|electronic|engineered|"
     r"industrial|chemical|semiconductor|high[- ]purity|composite|critical|metallic)"
@@ -89,6 +90,12 @@ _UMBRELLA_ADJ = (
 VAGUE_UMBRELLA_PRODUCT_RE = re.compile(
     rf"^\s*(?:[a-z0-9\-&/\s]{{0,30}}\s+)?{_UMBRELLA_ADJ}"
     rf"(?:\s*(?:,|and|&)\s*{_UMBRELLA_ADJ}|\s+{_UMBRELLA_ADJ})*\s+materials?\s*$",
+    re.IGNORECASE,
+)
+
+# Reject assembled T3 devices/panels/modules that slip through product pages
+ASSEMBLED_T3_RE = re.compile(
+    r"\b(liquid\s+crystal\s+display|lcd\s+panel|display\s+panel|battery\s+pack|battery\s+module|connector|sensor|transceiver|gasket|o-ring|seal|machinery|equipment)\b",
     re.IGNORECASE,
 )
 
@@ -218,7 +225,7 @@ def mint_or_get_t2_material(
 
 
 # ---------------------------------------------------------------------------
-# Stage 1 & 2: Multi-Strategy Product Hub Discovery + Depth-2 Scraper
+# Stage 1 & 2: Product Hub Discovery + Requests & Playwright Fallback Scraper
 # ---------------------------------------------------------------------------
 
 def _get_company_domain(ticker: str) -> Optional[str]:
@@ -373,7 +380,6 @@ def _discover_from_search(company_name: str, domain: str) -> List[str]:
             return False
         if _matches_allowed_domain(link, allowed):
             return True
-        # Allow divisional sister domains like linde-amt.com that include the company brand token
         host_clean = re.sub(r"[^a-z0-9]", "", parsed.netloc.lower())
         return bool(brand_token and len(brand_token) >= 4 and brand_token in host_clean)
 
@@ -497,7 +503,10 @@ def _clean_product_html(html: str, page_url: str, allowed_domains: Set[str]) -> 
 
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     blocks: List[str] = []
-    for el in soup.find_all(["h1", "h2", "h3", "h4", "li", "p", "td"]):
+    for el in soup.find_all(["h1", "h2", "h3", "h4", "li", "p", "td", "span", "div"]):
+        # Avoid dumping huge container divs; target leaf-level text blocks
+        if el.name in ("div", "span") and el.find(["p", "li", "h1", "h2", "h3", "h4", "table"]):
+            continue
         txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
         if 4 <= len(txt) <= 320:
             if el.name in ("h1", "h2", "h3", "h4"):
@@ -507,7 +516,48 @@ def _clean_product_html(html: str, page_url: str, allowed_domains: Set[str]) -> 
 
     deduped = list(dict.fromkeys(blocks))
     clean_text = f"URL: {page_url}\nTITLE: {title}\n" + "\n".join(deduped)
-    return clean_text[:4500], list(dict.fromkeys(child_links))
+    return clean_text[:5000], list(dict.fromkeys(child_links))
+
+
+def _fetch_with_playwright(urls: List[str], allowed_domains: Set[str]) -> str:
+    """Headless Chromium fallback for Akamai/Cloudflare-protected or JS-rendered product catalogs."""
+    if sync_playwright is None:
+        return ""
+    page_texts: List[str] = []
+    visited: Set[str] = set()
+    queue = list(urls)
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(
+                user_agent=HTTP_HEADERS["User-Agent"],
+                viewport={"width": 1366, "height": 900},
+                locale="en-US",
+            )
+            page = context.new_page()
+            while queue and len(visited) < min(MAX_PAGES_PER_COMPANY, 8):
+                url = queue.pop(0)
+                if url in visited:
+                    continue
+                visited.add(url)
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                    page.wait_for_timeout(2500)
+                    html = page.content()
+                    cleaned, children = _clean_product_html(html, page.url, allowed_domains)
+                    if len(cleaned) > 220:
+                        page_texts.append(cleaned)
+                    for child in children[:6]:
+                        if child not in visited and child not in queue:
+                            queue.append(child)
+                except Exception:
+                    continue
+            browser.close()
+    except Exception as e:
+        print(f"  Playwright fallback warning: {e}", flush=True)
+
+    return "\n\n====================\n\n".join(page_texts)[:26000]
 
 
 def crawl_company_catalog(domain: str, seed_urls: List[str]) -> str:
@@ -526,7 +576,7 @@ def crawl_company_catalog(domain: str, seed_urls: List[str]) -> str:
             if resp.status_code != 200 or "text/html" not in resp.headers.get("Content-Type", ""):
                 continue
             cleaned, children = _clean_product_html(resp.text, resp.url, allowed)
-            if len(cleaned) > 180:
+            if len(cleaned) > 220:
                 page_texts.append(cleaned)
             for child in children:
                 if child not in visited and child not in queue:
@@ -535,7 +585,11 @@ def crawl_company_catalog(domain: str, seed_urls: List[str]) -> str:
         except Exception:
             continue
 
-    return "\n\n====================\n\n".join(page_texts)[:26000]
+    corpus = "\n\n====================\n\n".join(page_texts)[:26000]
+    if len(corpus) < 350:
+        print("  Static HTTP blocked or JS-rendered — trying headless Chromium fallback...", flush=True)
+        corpus = _fetch_with_playwright(seed_urls, allowed)
+    return corpus
 
 
 # ---------------------------------------------------------------------------
@@ -547,17 +601,17 @@ class DiscoveredCatalogProduct(BaseModel):
         description="Commercial product name, chemical/material grade, or brand line listed on the webpage."
     )
     canonical_material: str = Field(
-        description="Matched canonical T2 material name from the provided taxonomy list, or a specific Title Case material chemistry/alloy/polymer class if novel (e.g. 'Carbon Fiber and Prepregs', 'Aerogel and Ceramic Thermal Insulation', 'Ultra-High Purity Electronic Gases'). Never an umbrella like 'Advanced Materials' or 'Metallic Materials'."
+        description="Matched canonical T2 material name from the provided taxonomy list, or a specific Title Case material chemistry/alloy/polymer class if novel (e.g. 'Additive Manufacturing Metal Powders', 'Thermal Spray and Protective Coatings', 'Electronic Glass Fabrics', 'ALD and CVD Precursor Gases'). Never force an unrelated canonical name."
     )
     material_group: str = Field(
         description="Material family/group (e.g. 'Wafers and substrates', 'Semiconductor chemicals', 'Fluoropolymers', 'Battery', 'Specialty alloys', 'Technical ceramics', 'Aerospace and industrial')."
     )
     is_advanced_material: bool = Field(
-        description="True ONLY if this is an engineered, high-purity, or customer-process-qualified advanced material (T2), including specialty electronic gases/precursors, optical fibers/glass, structural composites/prepregs, thermal/ablative ceramics, atomized metal powders, copper clad laminates, or engineered alloys. False for commodity construction/packaging resins, raw ores (T0), mechanical hardware (gaskets, O-rings, seals, replacement batteries), or generic segment umbrellas."
+        description="True ONLY if this is an engineered, high-purity, or customer-process-qualified advanced material (T2): semiconductor wafers, photoresists, CMP slurries, ALD/CVD precursors & electronic gases, electronic glass fabrics, copper clad laminates, specialty silicones, fluoropolymers, structural composites/prepregs, thermal/ablative ceramics, atomized metal powders, thermal spray coatings, optical glass/fibers, battery active materials, NdFeB magnets, or superalloys. False for assembled LCD display panels, battery cells/packs, mechanical hardware, raw ores (T0), commodity construction resins, or generic umbrellas."
     )
     exclusion_reason: Optional[str] = Field(
         default=None,
-        description="If is_advanced_material is False, briefly state why (e.g., 'Commodity construction resin', 'Mechanical hardware / gasket', 'Generic segment umbrella').",
+        description="If is_advanced_material is False, briefly state why (e.g., 'Assembled T3 display panel', 'Commodity construction resin', 'Generic segment umbrella').",
     )
     performance_spec: Optional[str] = Field(
         default=None,
@@ -699,16 +753,16 @@ def run_catalog_pipeline(conn, force_tickers: Optional[List[str]] = None, dry_ru
         2. For each product, strictly evaluate `is_advanced_material`:
            - Set `is_advanced_material = true` ONLY if it is a **Tier-2 (T2) engineered advanced material**—customer-process-qualified, high-purity, or specialty performance material:
              * Semiconductor wafers, photoresists, CMP slurries, ALD/CVD precursors & ultra-high-purity electronic gases (NF3, SiH4, WF6, HBr, noble gases), specialty silicones, fluoropolymers.
-             * Structural composites, prepregs, ablatives, high-temperature ceramic/aerogel thermal insulation, atomized metal powders, lightning-strike metallic mesh.
-             * Specialty glass, optical fibers, OLED/display substrates, cathode/anode battery materials, NdFeB magnets, titanium/nickel superalloys, copper clad laminates.
+             * Structural composites, prepregs, ablatives, high-temperature ceramic/aerogel thermal insulation, additive manufacturing metal powders, thermal spray coatings, lightning-strike metallic mesh.
+             * Electronic glass fabrics (woven fiberglass cloth for PCBs), specialty optical glass/fibers, cathode/anode battery materials, NdFeB magnets, titanium/nickel superalloys, copper clad laminates.
            - Set `is_advanced_material = false` for:
+             * Assembled downstream devices/components (T3): Liquid Crystal Display (LCD) panels, battery cells/packs, connectors, sensors, gaskets, O-rings, seals, machinery.
              * Commodity construction, infrastructure, or bulk packaging materials (standard PVC pipe resin, POVAL/polyvinyl alcohol, cement, commodity polyethylene) unless explicitly high-purity electronic/battery grade.
              * Raw ores/metals or unrefined feedstocks (T0/T1 like raw silicon metal, copper ore, bulk methanol).
-             * Discrete mechanical hardware, replacement parts, gaskets, O-rings, seals, assembled batteries, connectors, or machinery (T3).
              * Generic category headers (`"Advanced Materials"`, `"Electronic Specialty and Advanced Materials"`).
-        3. Match `canonical_material` to an EXACT name from this T2 taxonomy list whenever applicable:
+        3. Match `canonical_material` to an EXACT name from this T2 taxonomy list ONLY when chemically accurate:
            [{t2_vocab}]
-           If genuinely novel, provide a specific Title Case chemical/material class name (never a vague umbrella like `"Metallic Materials"` or `"Advanced Materials"`).
+           CRITICAL: NEVER force an inaccurate match (e.g., do NOT map Electronic Glass Fabrics to Optical Fiber, do NOT map Metal Powders to Metal Matrix Composites, do NOT map Coating Slurries to Structural Adhesives). When no exact match exists in the list, mint a clean, accurate Title Case canonical class name (e.g., `"Electronic Glass Fabrics"`, `"Additive Manufacturing Metal Powders"`, `"Thermal Spray and Protective Coatings"`).
         4. Emit ONE entry per canonical material class (combine multiple grades or end-markets into `end_demand` and `performance_spec`).
 
         CRAWLED PRODUCT CATALOG PAGES:
@@ -734,11 +788,13 @@ def run_catalog_pipeline(conn, force_tickers: Optional[List[str]] = None, dry_ru
                 or not canon_label
                 or VAGUE_UMBRELLA_PRODUCT_RE.match(canon_label)
                 or VAGUE_UMBRELLA_PRODUCT_RE.match(raw_name)
+                or ASSEMBLED_T3_RE.search(raw_name)
+                or ASSEMBLED_T3_RE.search(canon_label)
                 or BARE_T0_T1_NAMES_RE.match(canon_label)
             ):
                 stats["filtered_out"] += 1
                 print(
-                    f"    [FILTERED OUT] {raw_name or canon_label} -> {item.get('exclusion_reason') or 'Non-T2 / Umbrella'}",
+                    f"    [FILTERED OUT] {raw_name or canon_label} -> {item.get('exclusion_reason') or 'Non-T2 / T3 Assembly / Umbrella'}",
                     flush=True,
                 )
                 continue
