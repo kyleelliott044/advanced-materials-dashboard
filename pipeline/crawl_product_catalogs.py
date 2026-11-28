@@ -1,11 +1,15 @@
 import argparse
+import gzip
+import hashlib
 import json
 import os
 import re
 import time
 from collections import Counter
-from typing import Dict, List, Optional, Set, Tuple
-from urllib.parse import urljoin, urlparse
+from dataclasses import dataclass, field
+from typing import Dict, List, Literal, Optional, Set, Tuple
+from urllib.parse import unquote, urljoin, urlparse
+from urllib.robotparser import RobotFileParser
 
 import psycopg
 import requests
@@ -14,6 +18,11 @@ from bs4 import BeautifulSoup
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+
+try:
+    import tldextract
+except ImportError:
+    tldextract = None
 
 try:
     from playwright.sync_api import sync_playwright
@@ -33,30 +42,21 @@ try:
 except ImportError:
     from pipeline.ai_usage_logger import record_ai_usage
 
-DATABASE_URL = os.environ["DATABASE_URL"]
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "")
-BATCH_LIMIT = int(os.environ.get("CATALOG_BATCH_LIMIT", "15"))
-MAX_PAGES_PER_COMPANY = int(os.environ.get("MAX_PAGES_PER_COMPANY", "14"))
 
 HTTP_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": "AdvancedMaterialsResearchBot/1.0 (+https://materials-macro.io/bot)",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
-    "Accept-Encoding": "gzip, deflate",
-    "Upgrade-Insecure-Requests": "1",
 }
 
+# Verified entry points (used when seeded or --refresh is requested)
 SEED_CATALOG_URLS: Dict[str, List[str]] = {
     "MMM": [
         "https://www.3m.com/3M/en_US/p/c/advanced-materials/",
     ],
     "LIN": [
-        "https://www.linde-amt.com/en/atomization",
+        "https://www.linde-amt.com/atomization",
+        "https://www.linde.com/about-us/our-expertise/advanced-material-technologies",
     ],
     "AI.PA": [
         "https://electronics.airliquide.com/alohatm",
@@ -65,24 +65,33 @@ SEED_CATALOG_URLS: Dict[str, List[str]] = {
     ],
     "GLW": [
         "https://www.corning.com/worldwide/en/products/advanced-optics/product-materials/optical-materials.html",
-        "https://www.corning.com/au/en/products/advanced-optics/resources/product-information.html",
-        "https://www.corning.com/emea/en/products/advanced-optics/product-materials/specialty-glass-and-glass-ceramics/resources.html",
+        "https://www.corning.com/worldwide/en/products/advanced-optics/product-materials/specialty-glass-and-glass-ceramics/resources.html",
     ],
     "1303.TW": [
         "https://www.npc.com.tw/j2npc/enus/prodcate/Electronic%20Material",
     ],
 }
 
+# Specific product/material path keywords (tightened to avoid generic noise)
 PRODUCT_URL_INCLUDE_RE = re.compile(
-    r"(^|/)(products?|prodcate|product-materials|materials?|solutions?|chemicals?|polymers?|semiconductor|electronics?|metals?|alloys?|ceramics?|coatings?|specialty|advanced|portfolio|catalog|offerings?|offer-brands|our-brands|business|gases|optical|optics|glass|display|atomization|p/c|expertise)(/|$|-|_|\.|\?|%20)",
+    r"(^|/)(products?|prodcate|product-materials|materials?|chemicals?|polymers?|semiconductor|metals?|alloys?|ceramics?|coatings?|specialty|advanced|catalog|offer-brands|our-brands|gases|optical|optics|atomization|p/c)(/|$|-|_|\.|%20)",
     re.IGNORECASE,
 )
 
-PRODUCT_URL_EXCLUDE_RE = re.compile(
-    r"/(investor|ir|news|press|media|career|jobs?|about|sustainability|esg|contact|legal|privacy|cookie|login|cart|support|faq|events?|blog|stories|insights|whitepaper|webinar)(/|$|-|_)",
+# Terminal path segments that indicate non-product corporate pages
+TERMINAL_EXCLUDE_SEGMENT_RE = re.compile(
+    r"^(investors?|ir|news|newsroom|press|press-releases?|media|careers?|jobs?|sustainability|esg|contact|contact-us|legal|privacy|cookie|cookies|login|cart|support|faq|events?|blog|stories|insights|whitepapers?|webinars?)$",
     re.IGNORECASE,
 )
 
+# Non-English locale codes (supports en_US, de-DE, ja_JP, zh_tw, etc.)
+NON_EN_LOCALE_RE = re.compile(
+    r"^(de|fr|ja|jp|zh|cn|es|pt|ko|kr|it|ru|ar|nl|sv|pl|tr)(?:[-_][a-z]{2,4})?$",
+    re.IGNORECASE,
+)
+EN_LOCALE_RE = re.compile(r"^(en(?:[-_][a-z]{2})?|enus|worldwide|global|emea|americas|apac|au|us|uk)$", re.IGNORECASE)
+
+# Reject generic segment umbrellas that are not specific physical materials
 _UMBRELLA_ADJ = (
     r"(?:advanced|specialty|functional|performance|electronic|engineered|"
     r"industrial|chemical|semiconductor|high[- ]purity|composite|critical|metallic)"
@@ -93,9 +102,9 @@ VAGUE_UMBRELLA_PRODUCT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Reject assembled T3 devices/panels/modules that slip through product pages
-ASSEMBLED_T3_RE = re.compile(
-    r"\b(liquid\s+crystal\s+display|lcd\s+panel|display\s+panel|battery\s+pack|battery\s+module|connector|sensor|transceiver|gasket|o-ring|seal|machinery|equipment)\b",
+# Exact head-noun check for obvious non-material T3 hardware
+ASSEMBLED_T3_HEAD_NOUN_RE = re.compile(
+    r"\b(liquid\s+crystal\s+displays?|lcd\s+panels?|display\s+panels?|battery\s+packs?|battery\s+modules?|connectors?|o-rings?|machinery|equipment)\s*$",
     re.IGNORECASE,
 )
 
@@ -105,23 +114,134 @@ BARE_T0_T1_NAMES_RE = re.compile(
     re.IGNORECASE,
 )
 
-GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
-GROQ_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
-exhausted_gemini_models: Set[str] = set()
-exhausted_groq_models: Set[str] = set()
-gemini_calls_used = 0
-groq_calls_used = 0
+MULTI_PART_PUBLIC_SUFFIXES = {
+    "com.tw", "org.tw", "net.tw", "co.jp", "ne.jp", "or.jp",
+    "co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn",
+    "com.au", "com.br", "com.mx", "co.kr", "co.in", "com.sg",
+}
 
-gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+# ---------------------------------------------------------------------------
+# Domain, Locale, Robots & URL Utilities
+# ---------------------------------------------------------------------------
+
+def registrable_domain(host_or_url: str) -> str:
+    raw = host_or_url.strip().lower()
+    if "://" in raw:
+        raw = urlparse(raw).netloc.lower()
+    raw = raw.split(":")[0].removeprefix("www.")
+    if not raw:
+        return ""
+    if tldextract is not None:
+        ext = tldextract.extract(raw)
+        if ext.domain and ext.suffix:
+            return f"{ext.domain}.{ext.suffix}"
+    parts = [p for p in raw.split(".") if p]
+    if len(parts) >= 3 and ".".join(parts[-2:]) in MULTI_PART_PUBLIC_SUFFIXES:
+        return ".".join(parts[-3:])
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return raw
+
+
+def normalize_host(url: str) -> str:
+    return urlparse(url).netloc.lower().split(":")[0].removeprefix("www.")
+
+
+def is_allowed_host(url: str, allowed_reg_domains: Set[str]) -> bool:
+    reg = registrable_domain(url)
+    return bool(reg and reg in allowed_reg_domains)
+
+
+def inspect_locale_and_canonical_path(url: str) -> Tuple[bool, str]:
+    """
+    Returns (is_english_or_neutral, canonical_dedup_url).
+    Rejects non-English locale segments (de_DE, ja-JP, zh_tw, /fr/) and strips
+    region/English locale prefixes (/worldwide/en/, /3M/en_US/, /au/en/) for deduplication.
+    """
+    parsed = urlparse(url)
+    segs = [s for s in parsed.path.split("/") if s]
+    kept_segs: List[str] = []
+    for idx, seg in enumerate(segs):
+        decoded = unquote(seg)
+        if NON_EN_LOCALE_RE.match(decoded):
+            return False, url
+        # Strip leading region/English locale segments (e.g. /worldwide/en/ or /en_US/)
+        if idx <= 2 and EN_LOCALE_RE.match(decoded):
+            continue
+        kept_segs.append(seg.lower())
+    canon = f"{parsed.scheme}://{normalize_host(url)}/{'/'.join(kept_segs)}".rstrip("/")
+    return True, canon
+
+
+def is_excluded_path(url: str) -> bool:
+    segs = [unquote(s).lower() for s in urlparse(url).path.split("/") if s]
+    if not segs:
+        return False
+    # Check final 2 segments only so /about-us/our-expertise/advanced-material-technologies is NOT blocked
+    tail = segs[-2:]
+    return any(TERMINAL_EXCLUDE_SEGMENT_RE.match(s) for s in tail)
+
+
+class RobotsCache:
+    def __init__(self):
+        self._parsers: Dict[str, Optional[RobotFileParser]] = {}
+        self._sitemaps: Dict[str, List[str]] = {}
+
+    def _load(self, base_url: str) -> Tuple[Optional[RobotFileParser], List[str]]:
+        parsed = urlparse(base_url)
+        origin = f"{parsed.scheme}://{parsed.netloc.lower()}"
+        if origin in self._parsers:
+            return self._parsers[origin], self._sitemaps.get(origin, [])
+
+        rp = RobotFileParser()
+        sitemaps: List[str] = []
+        robots_url = f"{origin}/robots.txt"
+        try:
+            resp = requests.get(robots_url, headers=HTTP_HEADERS, timeout=10)
+            if resp.status_code == 200:
+                lines = resp.text.splitlines()
+                rp.parse(lines)
+                for line in lines:
+                    if line.lower().startswith("sitemap:"):
+                        sm = line.split(":", 1)[1].strip()
+                        if sm:
+                            sitemaps.append(sm)
+            else:
+                rp = None
+        except Exception:
+            rp = None
+
+        self._parsers[origin] = rp
+        self._sitemaps[origin] = sitemaps
+        return rp, sitemaps
+
+    def can_fetch(self, url: str) -> bool:
+        rp, _ = self._load(url)
+        if rp is None:
+            return True
+        try:
+            return rp.can_fetch(HTTP_HEADERS["User-Agent"], url)
+        except Exception:
+            return True
+
+    def get_sitemaps(self, domain: str) -> List[str]:
+        found: List[str] = []
+        for origin in (f"https://www.{domain}", f"https://{domain}"):
+            _, sms = self._load(origin)
+            found.extend(sms)
+        if not found:
+            found = [f"https://www.{domain}/sitemap.xml", f"https://{domain}/sitemap.xml"]
+        return list(dict.fromkeys(found))
 
 
 # ---------------------------------------------------------------------------
 # Database Helpers
 # ---------------------------------------------------------------------------
 
-def connect_db():
+def connect_db(database_url: str):
     return psycopg.connect(
-        DATABASE_URL,
+        database_url,
         autocommit=True,
         keepalives=1,
         keepalives_idle=30,
@@ -138,7 +258,37 @@ def ensure_schema(conn):
               ticker TEXT PRIMARY KEY,
               domain TEXT NOT NULL,
               catalog_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
-              last_crawled_at TIMESTAMPTZ
+              allowed_domains JSONB NOT NULL DEFAULT '[]'::jsonb,
+              last_crawled_at TIMESTAMPTZ,
+              last_attempt_at TIMESTAMPTZ,
+              last_status TEXT,
+              last_error TEXT,
+              next_retry_at TIMESTAMPTZ
+            );
+            """
+        )
+        cur.execute(
+            """
+            ALTER TABLE company_product_sources
+              ADD COLUMN IF NOT EXISTS allowed_domains JSONB NOT NULL DEFAULT '[]'::jsonb,
+              ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ,
+              ADD COLUMN IF NOT EXISTS last_status TEXT,
+              ADD COLUMN IF NOT EXISTS last_error TEXT,
+              ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ;
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS taxonomy_review_queue (
+              id SERIAL PRIMARY KEY,
+              proposed_name TEXT UNIQUE NOT NULL,
+              material_group TEXT,
+              sample_ticker TEXT,
+              sample_product TEXT,
+              sample_quote TEXT,
+              seen_count INT NOT NULL DEFAULT 1,
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
             """
         )
@@ -148,12 +298,11 @@ def ensure_schema(conn):
             ADD COLUMN IF NOT EXISTS target_product TEXT;
             """
         )
-    conn.commit()
-    return conn
 
 
 def normalize_alias_key(raw: str) -> str:
-    s = re.sub(r"\s*\([^)]*\)?", " ", (raw or "").strip())
+    # Strip balanced parenthetical notes only; keep text if '(' is unmatched
+    s = re.sub(r"\s*\([^)]*\)", " ", (raw or "").strip())
     s = s.replace(".", "").replace("&", " and ").replace("/", " and ")
     return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
@@ -178,54 +327,28 @@ def load_material_registry(conn) -> Tuple[Dict[str, Tuple[int, str, str]], Dict[
     return alias_map, by_id
 
 
-def mint_or_get_t2_material(
-    conn,
+def resolve_existing_t2(
+    raw_label: str,
     alias_map: Dict[str, Tuple[int, str, str]],
-    by_id: Dict[int, Tuple[str, str, str]],
-    canonical_name: str,
-    material_group: str,
 ) -> Optional[Tuple[int, str, str]]:
-    k = normalize_alias_key(canonical_name)
+    k = normalize_alias_key(raw_label)
     if not k or len(k) < 3:
         return None
     if k in alias_map:
         return alias_map[k]
     if k.endswith("s") and k[:-1] in alias_map:
         return alias_map[k[:-1]]
+    return None
 
-    clean_name = re.sub(r"\s+", " ", canonical_name.strip())
-    slug = f"t2-{re.sub(r'[^a-z0-9]+', '-', clean_name.lower()).strip('-')}"[:90]
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO materials (slug, canonical_name, tier, material_group)
-            VALUES (%s, %s, 'T2', %s)
-            ON CONFLICT (canonical_name) DO UPDATE SET
-                canonical_name = EXCLUDED.canonical_name
-            RETURNING id, canonical_name, tier;
-            """,
-            (slug, clean_name, material_group or "Engineered Materials"),
-        )
-        row = cur.fetchone()
-        if not row:
-            return None
-        mid, cname, tier = row
-        cur.execute(
-            """
-            INSERT INTO material_aliases (alias_normalized, material_id)
-            VALUES (%s, %s)
-            ON CONFLICT (alias_normalized) DO NOTHING;
-            """,
-            (k, mid),
-        )
-    conn.commit()
-    alias_map[k] = (mid, cname, tier)
-    by_id[mid] = (cname, tier, material_group or "Engineered Materials")
-    return (mid, cname, tier)
+
+def make_collision_safe_slug(canonical_name: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", canonical_name.lower()).strip("-")
+    digest = hashlib.sha1(canonical_name.lower().encode("utf-8")).hexdigest()[:6]
+    return f"t2-{base[:78]}-{digest}"
 
 
 # ---------------------------------------------------------------------------
-# Stage 1 & 2: Product Hub Discovery + Requests & Playwright Fallback Scraper
+# Discovery & Scoped Crawling
 # ---------------------------------------------------------------------------
 
 def _get_company_domain(ticker: str) -> Optional[str]:
@@ -233,155 +356,161 @@ def _get_company_domain(ticker: str) -> Optional[str]:
         website = (yf.Ticker(ticker).info or {}).get("website", "")
         if website:
             parsed = urlparse(website if "://" in website else f"https://{website}")
-            host = parsed.netloc.lower()
-            return host[4:] if host.startswith("www.") else host
+            return parsed.netloc.lower().split(":")[0].removeprefix("www.")
     except Exception:
         pass
     return None
 
 
-def _allowed_domains(primary_domain: str, seed_urls: Optional[List[str]] = None) -> Set[str]:
-    domains = {primary_domain.lower().lstrip("www.")}
-    for u in seed_urls or []:
-        host = urlparse(u).netloc.lower()
-        if host.startswith("www."):
-            host = host[4:]
-        if host:
-            domains.add(host)
-            parts = host.split(".")
-            if len(parts) > 2:
-                domains.add(".".join(parts[-2:]))
-    return domains
+def _brand_tokens(company_name: str, domain: str) -> Set[str]:
+    tokens: Set[str] = set()
+    reg = registrable_domain(domain)
+    if reg:
+        tokens.add(reg.split(".")[0])
+    cleaned = re.sub(
+        r"\b(inc|corp|corporation|plc|co|ltd|kgaa|ag|se|sa|nv|ab|group|holdings?|materials?|technologies|chemical)\b\.?",
+        "",
+        company_name.lower(),
+    )
+    for tok in re.findall(r"[a-z0-9]{4,}", cleaned):
+        tokens.add(tok)
+    return tokens
 
 
-def _matches_allowed_domain(url: str, allowed_domains: Set[str]) -> bool:
-    host = urlparse(url).netloc.lower()
-    if host.startswith("www."):
-        host = host[4:]
-    return any(host == d or host.endswith(f".{d}") for d in allowed_domains)
-
-
-def _is_english_or_neutral_url(url: str) -> bool:
-    path = urlparse(url).path.lower()
-    non_en = re.search(r"/(de|fr|ja|jp|zh|cn|es|pt|ko|kr|it|ru|ar|nl|sv|pl|tr)(-[a-z]{2})?(/|$)", path)
-    return non_en is None
-
-
-def _discover_from_robots_and_sitemaps(domain: str) -> List[str]:
-    allowed = _allowed_domains(domain)
-    sitemap_urls: List[str] = []
-    for base in (f"https://www.{domain}", f"https://{domain}"):
-        try:
-            r = requests.get(f"{base}/robots.txt", headers=HTTP_HEADERS, timeout=10)
-            if r.status_code == 200 and "sitemap:" in r.text.lower():
-                for line in r.text.splitlines():
-                    if line.lower().startswith("sitemap:"):
-                        sm = line.split(":", 1)[1].strip()
-                        if sm:
-                            sitemap_urls.append(sm)
-                if sitemap_urls:
-                    break
-        except Exception:
-            continue
-
-    if not sitemap_urls:
-        sitemap_urls = [f"https://www.{domain}/sitemap.xml", f"https://{domain}/sitemap.xml"]
-
-    found: List[str] = []
+def _discover_from_sitemaps(domain: str, allowed_reg: Set[str], robots: RobotsCache) -> List[str]:
+    queue = robots.get_sitemaps(domain)
     visited_sm: Set[str] = set()
-    queue = list(dict.fromkeys(sitemap_urls))
+    found: List[str] = []
 
-    while queue and len(visited_sm) < 8 and len(found) < 40:
+    while queue and len(visited_sm) < 12 and len(found) < 50:
         sm_url = queue.pop(0)
-        if sm_url in visited_sm:
+        if sm_url in visited_sm or not robots.can_fetch(sm_url):
             continue
         visited_sm.add(sm_url)
         try:
-            resp = requests.get(sm_url, headers=HTTP_HEADERS, timeout=12)
-            if resp.status_code != 200 or "<loc>" not in resp.text:
+            resp = requests.get(sm_url, headers=HTTP_HEADERS, timeout=12, stream=True)
+            if resp.status_code != 200:
                 continue
-            locs = re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", resp.text, re.IGNORECASE)
+            raw_bytes = resp.raw.read(4 * 1024 * 1024, decode_content=True)
+            if sm_url.lower().endswith(".gz") or raw_bytes[:2] == b"\x1f\x8b":
+                try:
+                    raw_bytes = gzip.decompress(raw_bytes)
+                except Exception:
+                    pass
+            xml_text = raw_bytes.decode("utf-8", errors="ignore")
+            if "<loc>" not in xml_text:
+                continue
+
+            locs = re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", xml_text, re.IGNORECASE)
+            child_sitemaps = [u for u in locs if u.lower().endswith((".xml", ".xml.gz"))]
+            # Prioritize product/catalog child sitemaps first
+            child_sitemaps.sort(
+                key=lambda u: 0 if re.search(r"product|catalog|material|chem|electr", u, re.I) else 1
+            )
+            for csm in child_sitemaps:
+                if csm not in visited_sm and not re.search(r"news|press|blog|career|investor", csm, re.I):
+                    queue.append(csm)
+
             for u in locs:
-                low = u.lower()
-                if low.endswith(".xml") or "sitemap" in low:
-                    if any(k in low for k in ("product", "en", "us", "page", "index", "sitemap")) and u not in visited_sm:
-                        queue.append(u)
+                if u in child_sitemaps:
                     continue
+                is_en, _ = inspect_locale_and_canonical_path(u)
                 path = urlparse(u).path
                 if (
-                    _matches_allowed_domain(u, allowed)
-                    and _is_english_or_neutral_url(u)
+                    is_allowed_host(u, allowed_reg)
+                    and is_en
                     and PRODUCT_URL_INCLUDE_RE.search(path)
-                    and not PRODUCT_URL_EXCLUDE_RE.search(path)
-                    and not low.endswith((".pdf", ".jpg", ".png", ".jpeg", ".svg"))
+                    and not is_excluded_path(u)
+                    and not u.lower().endswith((".pdf", ".jpg", ".png", ".jpeg", ".svg"))
                 ):
                     found.append(u.split("#")[0].rstrip("/"))
-        except Exception:
+        except Exception as e:
+            print(f"    [sitemap warning] {sm_url}: {e}", flush=True)
             continue
 
     return list(dict.fromkeys(found))
 
 
-def _discover_from_homepage(domain: str) -> List[str]:
-    allowed = _allowed_domains(domain)
+def _discover_from_homepage_and_satellites(
+    domain: str,
+    brand_toks: Set[str],
+    robots: RobotsCache,
+) -> Tuple[List[str], Set[str]]:
+    allowed_reg = {registrable_domain(domain)}
     found: List[str] = []
+
     for base in (f"https://www.{domain}", f"https://{domain}"):
+        if not robots.can_fetch(base):
+            continue
         try:
             resp = requests.get(base, headers=HTTP_HEADERS, timeout=15, allow_redirects=True)
             if resp.status_code != 200:
+                print(f"    [homepage {resp.status_code}] {base}", flush=True)
                 continue
             final_base = resp.url
+            allowed_reg.add(registrable_domain(final_base))
             soup = BeautifulSoup(resp.text, "html.parser")
+
             for a in soup.find_all("a", href=True):
                 href = urljoin(final_base, a["href"]).split("#")[0].rstrip("/")
                 parsed = urlparse(href)
-                path = parsed.path
-                sub_host = parsed.netloc.lower()
+                if parsed.scheme not in ("http", "https"):
+                    continue
+                link_reg = registrable_domain(href)
+                host_clean = re.sub(r"[^a-z0-9]", "", parsed.netloc.lower())
+
+                # Satellite-domain discovery: accept off-domain corporate sites containing the company brand token
+                if link_reg not in allowed_reg:
+                    if any(tok in host_clean for tok in brand_toks) and not is_excluded_path(href):
+                        allowed_reg.add(link_reg)
+                    else:
+                        continue
+
+                is_en, _ = inspect_locale_and_canonical_path(href)
+                if not is_en or is_excluded_path(href):
+                    continue
                 label = a.get_text(" ", strip=True)
                 if (
-                    _matches_allowed_domain(href, allowed)
-                    and _is_english_or_neutral_url(href)
-                    and not PRODUCT_URL_EXCLUDE_RE.search(path)
-                    and (
-                        PRODUCT_URL_INCLUDE_RE.search(path)
-                        or PRODUCT_URL_INCLUDE_RE.search(f"/{label}/")
-                        or PRODUCT_URL_INCLUDE_RE.search(sub_host)
-                    )
+                    PRODUCT_URL_INCLUDE_RE.search(parsed.path)
+                    or PRODUCT_URL_INCLUDE_RE.search(f"/{label}/")
+                    or PRODUCT_URL_INCLUDE_RE.search(parsed.netloc)
                 ):
                     found.append(href)
             if found:
                 break
-        except Exception:
+        except Exception as e:
+            print(f"    [homepage error] {base}: {e}", flush=True)
             continue
-    return list(dict.fromkeys(found))
+
+    return list(dict.fromkeys(found)), allowed_reg
 
 
-def _discover_from_search(company_name: str, domain: str) -> List[str]:
-    allowed = _allowed_domains(domain)
+def _discover_from_search(company_name: str, domain: str, brand_toks: Set[str], allowed_reg: Set[str]) -> List[str]:
     clean_co = re.sub(
         r"\b(inc|corp|corporation|plc|co|ltd|kgaa|ag|se|sa|nv|ab)\b\.?",
         "",
         company_name,
         flags=re.IGNORECASE,
     ).strip()
-    brand_token = re.sub(r"[^a-z0-9]", "", clean_co.split()[0].lower()) if clean_co else ""
-
     queries = [
         f'site:{domain} ("advanced materials" OR "electronic materials" OR "specialty" OR products)',
         f'"{clean_co}" ("advanced materials" OR "electronic materials" OR "specialty chemicals") products',
     ]
     urls: List[str] = []
 
-    def _accept_search_url(link: str) -> bool:
+    def _accept_url(link: str) -> bool:
         if not link or link.lower().endswith(".pdf"):
             return False
-        parsed = urlparse(link)
-        if PRODUCT_URL_EXCLUDE_RE.search(parsed.path) or not _is_english_or_neutral_url(link):
+        is_en, _ = inspect_locale_and_canonical_path(link)
+        if not is_en or is_excluded_path(link):
             return False
-        if _matches_allowed_domain(link, allowed):
+        if is_allowed_host(link, allowed_reg):
             return True
-        host_clean = re.sub(r"[^a-z0-9]", "", parsed.netloc.lower())
-        return bool(brand_token and len(brand_token) >= 4 and brand_token in host_clean)
+        host_clean = re.sub(r"[^a-z0-9]", "", urlparse(link).netloc.lower())
+        if any(tok in host_clean for tok in brand_toks):
+            allowed_reg.add(registrable_domain(link))
+            return True
+        return False
 
     if SERPER_API_KEY:
         for q in queries:
@@ -395,12 +524,12 @@ def _discover_from_search(company_name: str, domain: str) -> List[str]:
                 resp.raise_for_status()
                 for item in resp.json().get("organic", []):
                     link = item.get("link", "").split("#")[0].rstrip("/")
-                    if _accept_search_url(link):
+                    if _accept_url(link):
                         urls.append(link)
                 if len(urls) >= 4:
                     break
-            except Exception:
-                continue
+            except Exception as e:
+                print(f"    [serper warning] {e}", flush=True)
 
     if len(urls) < 3 and DDGS is not None:
         for q in queries:
@@ -408,95 +537,156 @@ def _discover_from_search(company_name: str, domain: str) -> List[str]:
                 with DDGS() as ddgs:
                     for res in ddgs.text(q, max_results=10):
                         link = (res.get("href") or "").split("#")[0].rstrip("/")
-                        if _accept_search_url(link):
+                        if _accept_url(link):
                             urls.append(link)
                 if len(urls) >= 4:
                     break
                 time.sleep(1.0)
-            except Exception:
-                continue
+            except Exception as e:
+                print(f"    [ddgs warning] {e}", flush=True)
 
     return list(dict.fromkeys(urls))
 
 
-def discover_product_hubs(conn, ticker: str, company_name: str) -> Tuple[Optional[str], List[str]]:
+def discover_product_hubs(
+    conn,
+    ticker: str,
+    company_name: str,
+    robots: RobotsCache,
+    refresh: bool = False,
+    dry_run: bool = False,
+) -> Tuple[Optional[str], List[str], Set[str]]:
     if ticker in SEED_CATALOG_URLS:
         seeded = SEED_CATALOG_URLS[ticker]
-        seed_domain = urlparse(seeded[0]).netloc.lower().lstrip("www.")
+        seed_domain = normalize_host(seeded[0])
+        allowed_reg = {registrable_domain(u) for u in seeded}
+        if not dry_run:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO company_product_sources (ticker, domain, catalog_urls, allowed_domains)
+                    VALUES (%s, %s, %s::jsonb, %s::jsonb)
+                    ON CONFLICT (ticker) DO UPDATE SET
+                        domain = EXCLUDED.domain,
+                        catalog_urls = EXCLUDED.catalog_urls,
+                        allowed_domains = EXCLUDED.allowed_domains;
+                    """,
+                    (ticker, seed_domain, json.dumps(seeded), json.dumps(sorted(allowed_reg))),
+                )
+        return seed_domain, seeded, allowed_reg
+
+    cached_domain: Optional[str] = None
+    if not refresh:
         with conn.cursor() as cur:
             cur.execute(
-                """
-                INSERT INTO company_product_sources (ticker, domain, catalog_urls, last_crawled_at)
-                VALUES (%s, %s, %s::jsonb, NULL)
-                ON CONFLICT (ticker) DO UPDATE SET
-                    domain = EXCLUDED.domain,
-                    catalog_urls = EXCLUDED.catalog_urls;
-                """,
-                (ticker, seed_domain, json.dumps(seeded)),
+                "SELECT domain, catalog_urls, allowed_domains FROM company_product_sources WHERE ticker = %s;",
+                (ticker,),
             )
-        conn.commit()
-        return seed_domain, seeded
+            row = cur.fetchone()
+            if row:
+                cached_domain = row[0]
+                if row[1] and len(row[1]) > 0:
+                    allowed_reg = set(row[2] or []) | {registrable_domain(cached_domain)}
+                    return cached_domain, list(row[1]), allowed_reg
 
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT domain, catalog_urls FROM company_product_sources WHERE ticker = %s;",
-            (ticker,),
-        )
-        row = cur.fetchone()
-        if row and row[1] and len(row[1]) > 0:
-            return row[0], list(row[1])
-
-    domain = (row[0] if row and row[0] else None) or _get_company_domain(ticker)
+    domain = cached_domain or _get_company_domain(ticker)
     if not domain:
-        return None, []
+        return None, [], set()
 
-    urls = _discover_from_robots_and_sitemaps(domain)
+    brand_toks = _brand_tokens(company_name, domain)
+    home_urls, allowed_reg = _discover_from_homepage_and_satellites(domain, brand_toks, robots)
+    sitemap_urls = _discover_from_sitemaps(domain, allowed_reg, robots)
+    urls = list(dict.fromkeys(home_urls + sitemap_urls))
+
     if len(urls) < 3:
-        urls = list(dict.fromkeys(urls + _discover_from_homepage(domain)))
-    if len(urls) < 3:
-        urls = list(dict.fromkeys(urls + _discover_from_search(company_name, domain)))
+        search_urls = _discover_from_search(company_name, domain, brand_toks, allowed_reg)
+        urls = list(dict.fromkeys(urls + search_urls))
 
     def _hub_score(u: str) -> Tuple[int, int]:
         p = urlparse(u)
         segs = [s for s in p.path.strip("/").split("/") if s]
         has_kw = 0 if PRODUCT_URL_INCLUDE_RE.search(p.path) or PRODUCT_URL_INCLUDE_RE.search(p.netloc) else 1
-        depth_penalty = abs(len(segs) - 2)
-        return (has_kw, depth_penalty)
+        return (has_kw, abs(len(segs) - 2))
 
     urls.sort(key=_hub_score)
-    top_hubs = urls[:20]
+    # Keep top 5 seeds so crawl budget is reserved for child product pages
+    top_hubs = urls[:5]
 
-    if top_hubs:
+    if not dry_run:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO company_product_sources (ticker, domain, catalog_urls, last_crawled_at)
-                VALUES (%s, %s, %s::jsonb, NULL)
+                INSERT INTO company_product_sources (ticker, domain, catalog_urls, allowed_domains)
+                VALUES (%s, %s, %s::jsonb, %s::jsonb)
                 ON CONFLICT (ticker) DO UPDATE SET
                     domain = EXCLUDED.domain,
-                    catalog_urls = EXCLUDED.catalog_urls;
+                    catalog_urls = EXCLUDED.catalog_urls,
+                    allowed_domains = EXCLUDED.allowed_domains;
                 """,
-                (ticker, domain, json.dumps(top_hubs)),
+                (ticker, domain, json.dumps(top_hubs), json.dumps(sorted(allowed_reg))),
             )
-        conn.commit()
-    return domain, top_hubs
+    return domain, top_hubs, allowed_reg
 
 
-def _clean_product_html(html: str, page_url: str, allowed_domains: Set[str]) -> Tuple[str, List[str]]:
+def _seed_scope_prefixes(seed_urls: List[str]) -> List[Tuple[str, str]]:
+    """Returns (host, path_prefix) pairs so child expansion stays inside the catalog subtree."""
+    scopes: List[Tuple[str, str]] = []
+    for u in seed_urls:
+        p = urlparse(u)
+        host = normalize_host(u)
+        segs = [s for s in p.path.split("/") if s]
+        # Keep up to first 2 non-locale segments as scope prefix
+        non_loc = [s for s in segs if not EN_LOCALE_RE.match(unquote(s))]
+        prefix = "/" + "/".join(non_loc[:2]).lower() if non_loc else "/"
+        scopes.append((host, prefix))
+    return scopes
+
+
+def _within_seed_scope(url: str, scopes: List[Tuple[str, str]]) -> bool:
+    host = normalize_host(url)
+    segs = [s for s in urlparse(url).path.split("/") if s]
+    non_loc = [s for s in segs if not EN_LOCALE_RE.match(unquote(s))]
+    norm_path = "/" + "/".join(non_loc).lower()
+    for sc_host, sc_prefix in scopes:
+        if host == sc_host and (sc_prefix == "/" or norm_path.startswith(sc_prefix)):
+            return True
+    return False
+
+
+def _extract_page_content(
+    html: str,
+    page_url: str,
+    allowed_reg: Set[str],
+    scopes: List[Tuple[str, str]],
+) -> Tuple[str, List[str], int]:
+    """
+    Extracts structured body text + navigation/facet labels before decomposing nav/aside.
+    Returns (formatted_text, scoped_child_urls, main_body_char_count).
+    """
     soup = BeautifulSoup(html, "html.parser")
     child_links: List[str] = []
 
     for a in soup.find_all("a", href=True):
         href = urljoin(page_url, a["href"]).split("#")[0].rstrip("/")
-        path = urlparse(href).path
+        if urlparse(href).scheme not in ("http", "https"):
+            continue
+        is_en, _ = inspect_locale_and_canonical_path(href)
         if (
-            _matches_allowed_domain(href, allowed_domains)
-            and _is_english_or_neutral_url(href)
-            and PRODUCT_URL_INCLUDE_RE.search(path)
-            and not PRODUCT_URL_EXCLUDE_RE.search(path)
+            is_allowed_host(href, allowed_reg)
+            and is_en
+            and not is_excluded_path(href)
             and not href.lower().endswith((".pdf", ".jpg", ".png", ".zip"))
+            and (_within_seed_scope(href, scopes) or PRODUCT_URL_INCLUDE_RE.search(urlparse(href).path))
         ):
             child_links.append(href)
+
+    # Capture product taxonomy/facet labels from nav/aside before decomposing them
+    nav_labels: List[str] = []
+    for nav_el in soup.find_all(["nav", "aside"]):
+        for a in nav_el.find_all("a"):
+            lbl = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+            if 3 <= len(lbl) <= 90 and not re.search(r"^(home|about|contact|careers|news|investors|login|search)$", lbl, re.I):
+                nav_labels.append(lbl)
 
     for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "aside", "svg"]):
         tag.decompose()
@@ -504,203 +694,312 @@ def _clean_product_html(html: str, page_url: str, allowed_domains: Set[str]) -> 
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     blocks: List[str] = []
     for el in soup.find_all(["h1", "h2", "h3", "h4", "li", "p", "td", "span", "div"]):
-        # Avoid dumping huge container divs; target leaf-level text blocks
         if el.name in ("div", "span") and el.find(["p", "li", "h1", "h2", "h3", "h4", "table"]):
             continue
         txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True))
-        if 4 <= len(txt) <= 320:
+        if 4 <= len(txt) <= 360:
             if el.name in ("h1", "h2", "h3", "h4"):
                 blocks.append(f"## {txt}")
             else:
                 blocks.append(txt)
 
-    deduped = list(dict.fromkeys(blocks))
-    clean_text = f"URL: {page_url}\nTITLE: {title}\n" + "\n".join(deduped)
-    return clean_text[:5000], list(dict.fromkeys(child_links))
+    deduped_body = list(dict.fromkeys(blocks))
+    body_text = "\n".join(deduped_body)
+    nav_block = ""
+    if nav_labels:
+        nav_block = "\n[NAVIGATION / FACET CATEGORIES]: " + " | ".join(list(dict.fromkeys(nav_labels))[:40])
+
+    full_text = f"URL: {page_url}\nTITLE: {title}{nav_block}\n{body_text}"
+    return full_text[:9000], list(dict.fromkeys(child_links)), len(body_text)
 
 
-def _fetch_with_playwright(urls: List[str], allowed_domains: Set[str]) -> str:
-    """Headless Chromium fallback for Akamai/Cloudflare-protected or JS-rendered product catalogs."""
-    if sync_playwright is None:
-        return ""
-    page_texts: List[str] = []
-    visited: Set[str] = set()
-    queue = list(urls)
-
+def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]:
+    """Renders a single JS-heavy page via Playwright; returns (html, final_url, status_note)."""
+    if browser is None:
+        return None, url, "playwright_unavailable"
+    context = None
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context(
-                user_agent=HTTP_HEADERS["User-Agent"],
-                viewport={"width": 1366, "height": 900},
-                locale="en-US",
-            )
-            page = context.new_page()
-            while queue and len(visited) < min(MAX_PAGES_PER_COMPANY, 8):
-                url = queue.pop(0)
-                if url in visited:
-                    continue
-                visited.add(url)
-                try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                    page.wait_for_timeout(2500)
-                    html = page.content()
-                    cleaned, children = _clean_product_html(html, page.url, allowed_domains)
-                    if len(cleaned) > 220:
-                        page_texts.append(cleaned)
-                    for child in children[:6]:
-                        if child not in visited and child not in queue:
-                            queue.append(child)
-                except Exception:
-                    continue
-            browser.close()
+        context = browser.new_context(
+            user_agent=HTTP_HEADERS["User-Agent"],
+            viewport={"width": 1366, "height": 900},
+            locale="en-US",
+        )
+        page = context.new_page()
+        resp = page.goto(url, wait_until="networkidle", timeout=25000)
+        status = resp.status if resp else 0
+        if status >= 400:
+            return None, page.url, f"pw_http_{status}"
+        page.wait_for_timeout(1200)
+        return page.content(), page.url, f"pw_ok_{status}"
     except Exception as e:
-        print(f"  Playwright fallback warning: {e}", flush=True)
+        return None, url, f"pw_err:{type(e).__name__}"
+    finally:
+        if context:
+            try:
+                context.close()
+            except Exception:
+                pass
 
-    return "\n\n====================\n\n".join(page_texts)[:26000]
 
-
-def crawl_company_catalog(domain: str, seed_urls: List[str]) -> str:
-    allowed = _allowed_domains(domain, seed_urls)
+def crawl_company_catalog(
+    seed_urls: List[str],
+    allowed_reg: Set[str],
+    robots: RobotsCache,
+    max_pages: int = 16,
+) -> Tuple[str, Set[str]]:
+    """
+    Crawls up to `max_pages` within seed scopes, returning (combined_corpus, visited_final_urls).
+    Decides per page whether static HTTP yielded enough body content or needs Playwright.
+    """
+    scopes = _seed_scope_prefixes(seed_urls)
     visited: Set[str] = set()
+    seen_canon: Set[str] = set()
     queue: List[str] = list(seed_urls)
     page_texts: List[str] = []
 
-    while queue and len(visited) < MAX_PAGES_PER_COMPANY:
-        url = queue.pop(0)
-        if url in visited:
-            continue
-        visited.add(url)
-        try:
-            resp = requests.get(url, headers=HTTP_HEADERS, timeout=14, allow_redirects=True)
-            if resp.status_code != 200 or "text/html" not in resp.headers.get("Content-Type", ""):
+    pw_ctx = None
+    browser = None
+
+    try:
+        while queue and len(visited) < max_pages:
+            url = queue.pop(0)
+            is_en, canon = inspect_locale_and_canonical_path(url)
+            if not is_en or url in visited or canon in seen_canon:
                 continue
-            cleaned, children = _clean_product_html(resp.text, resp.url, allowed)
-            if len(cleaned) > 220:
+            if not is_allowed_host(url, allowed_reg) or not robots.can_fetch(url):
+                print(f"    [skip disallowed/robots] {url}", flush=True)
+                continue
+
+            visited.add(url)
+            seen_canon.add(canon)
+
+            html: Optional[str] = None
+            final_url = url
+            fetch_reason = "init"
+
+            try:
+                resp = requests.get(url, headers=HTTP_HEADERS, timeout=14, allow_redirects=True)
+                final_url = resp.url
+                if not is_allowed_host(final_url, allowed_reg):
+                    print(f"    [redirect off-domain] {url} -> {final_url}", flush=True)
+                    continue
+                if resp.status_code == 200 and "text/html" in resp.headers.get("Content-Type", ""):
+                    html = resp.text
+                    fetch_reason = "http_200"
+                else:
+                    fetch_reason = f"http_{resp.status_code}"
+            except Exception as e:
+                fetch_reason = f"http_err:{type(e).__name__}"
+
+            cleaned = ""
+            children: List[str] = []
+            body_len = 0
+            if html:
+                cleaned, children, body_len = _extract_page_content(html, final_url, allowed_reg, scopes)
+
+            # Per-page JS/bot-block trigger: if HTTP failed or main body (excluding nav) < 350 chars
+            if body_len < 350 and sync_playwright is not None:
+                if browser is None:
+                    pw_ctx = sync_playwright().start()
+                    browser = pw_ctx.chromium.launch(headless=True)
+                pw_html, pw_final, pw_note = _render_page_playwright(browser, url)
+                if pw_html and is_allowed_host(pw_final, allowed_reg):
+                    final_url = pw_final
+                    cleaned, children, body_len = _extract_page_content(pw_html, final_url, allowed_reg, scopes)
+                    fetch_reason = f"{fetch_reason}->{pw_note}"
+                else:
+                    fetch_reason = f"{fetch_reason}->{pw_note}"
+
+            visited.add(final_url)
+            print(f"    [{fetch_reason}] body={body_len}c | {final_url}", flush=True)
+
+            if body_len >= 120:
                 page_texts.append(cleaned)
-            for child in children:
-                if child not in visited and child not in queue:
-                    queue.append(child)
-            time.sleep(0.35)
-        except Exception:
-            continue
+                for child in children:
+                    c_en, c_canon = inspect_locale_and_canonical_path(child)
+                    if c_en and child not in visited and c_canon not in seen_canon and child not in queue:
+                        queue.append(child)
 
-    corpus = "\n\n====================\n\n".join(page_texts)[:26000]
-    if len(corpus) < 350:
-        print("  Static HTTP blocked or JS-rendered — trying headless Chromium fallback...", flush=True)
-        corpus = _fetch_with_playwright(seed_urls, allowed)
-    return corpus
+            time.sleep(0.3)
+    finally:
+        if browser:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        if pw_ctx:
+            try:
+                pw_ctx.stop()
+            except Exception:
+                pass
+
+    return "\n\n====================\n\n".join(page_texts)[:42000], visited
 
 
 # ---------------------------------------------------------------------------
-# Stage 3: Pydantic Schemas & Two-Step Extraction + Filtering
+# Stage 3: Two-Stage AI Pipeline (1. Extract SKUs -> 2. Classify T2)
 # ---------------------------------------------------------------------------
 
-class DiscoveredCatalogProduct(BaseModel):
-    raw_product_name: str = Field(
-        description="Commercial product name, chemical/material grade, or brand line listed on the webpage."
+class ExtractedCatalogItem(BaseModel):
+    raw_product_name: str = Field(description="Exact product, grade, or brand line name on the webpage.")
+    performance_spec: Optional[str] = Field(default=None, description="Technical specs/grades on page, or null.")
+    end_demand: Optional[str] = Field(default=None, description="Downstream applications mentioned, or null.")
+    source_url: str = Field(description="Exact URL header of the crawled page containing this product.")
+    source_quote: str = Field(description="Verbatim 8-30 word snippet copied directly from that crawled page.")
+
+
+class RawExtractionBatch(BaseModel):
+    items: List[ExtractedCatalogItem] = Field(default_factory=list)
+
+
+class ClassifiedCatalogItem(BaseModel):
+    raw_product_name: str
+    is_advanced_material: bool = Field(
+        description="True ONLY for Tier-2 (T2) customer-process-qualified engineered materials (semiconductor wafers, photoresists, CMP slurries, ALD/CVD precursors & UHP gases, electronic glass fabrics, copper clad laminates, specialty silicones, fluoropolymers, structural composites/prepregs, thermal ceramics, atomized AM metal powders, thermal spray coatings, optical glass/fibers, battery cathode/anode materials, NdFeB magnets, superalloys). False for assembled T3 displays/batteries/connectors, commodity construction/packaging resins, T0/T1 raw feedstocks, or generic segment umbrellas."
     )
     canonical_material: str = Field(
-        description="Matched canonical T2 material name from the provided taxonomy list, or a specific Title Case material chemistry/alloy/polymer class if novel (e.g. 'Additive Manufacturing Metal Powders', 'Thermal Spray and Protective Coatings', 'Electronic Glass Fabrics', 'ALD and CVD Precursor Gases'). Never force an unrelated canonical name."
+        description="Exact canonical T2 name from the taxonomy list if chemically accurate, OR a specific Title Case material class name if novel (never a vague umbrella like 'Metallic Materials' or 'Advanced Materials')."
     )
-    material_group: str = Field(
-        description="Material family/group (e.g. 'Wafers and substrates', 'Semiconductor chemicals', 'Fluoropolymers', 'Battery', 'Specialty alloys', 'Technical ceramics', 'Aerospace and industrial')."
-    )
-    is_advanced_material: bool = Field(
-        description="True ONLY if this is an engineered, high-purity, or customer-process-qualified advanced material (T2): semiconductor wafers, photoresists, CMP slurries, ALD/CVD precursors & electronic gases, electronic glass fabrics, copper clad laminates, specialty silicones, fluoropolymers, structural composites/prepregs, thermal/ablative ceramics, atomized metal powders, thermal spray coatings, optical glass/fibers, battery active materials, NdFeB magnets, or superalloys. False for assembled LCD display panels, battery cells/packs, mechanical hardware, raw ores (T0), commodity construction resins, or generic umbrellas."
-    )
-    exclusion_reason: Optional[str] = Field(
-        default=None,
-        description="If is_advanced_material is False, briefly state why (e.g., 'Assembled T3 display panel', 'Commodity construction resin', 'Generic segment umbrella').",
-    )
-    performance_spec: Optional[str] = Field(
-        default=None,
-        description="Key technical spec or grade property from the product page (e.g., '99.9999% purity', 'Low Dk/Df dielectric', '300mm epitaxial'), or null.",
-    )
-    end_demand: Optional[str] = Field(
-        default=None,
-        description="Target downstream applications mentioned on the page (e.g., 'Semiconductors, AI Servers', 'EV Batteries, Aerospace').",
-    )
-    source_url: str = Field(description="Exact URL from the crawled pages where this product was found.")
-    source_quote: str = Field(description="Verbatim snippet from the crawled product page naming this product.")
+    material_group: str = Field(description="Material family/group name.")
+    exclusion_reason: Optional[str] = Field(default=None, description="Reason if is_advanced_material is False.")
 
 
-class CatalogAuditBatch(BaseModel):
-    all_products_found: List[DiscoveredCatalogProduct] = Field(default_factory=list)
+class ClassifiedBatch(BaseModel):
+    classified: List[ClassifiedCatalogItem] = Field(default_factory=list)
 
 
-def _call_ai(prompt: str, schema) -> Optional[dict]:
-    global gemini_calls_used, groq_calls_used
+@dataclass
+class AIRouter:
+    database_url: str
+    gemini_api_key: str
+    groq_api_key: str
+    gemini_models: List[str] = field(default_factory=lambda: ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
+    groq_models: List[str] = field(
+        default_factory=lambda: ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+    )
+    exhausted_gemini: Set[str] = field(default_factory=set)
+    exhausted_groq: Set[str] = field(default_factory=set)
+    gemini_calls: int = 0
+    groq_calls: int = 0
 
-    if gemini_client:
-        for g_model in GEMINI_MODELS:
-            if g_model in exhausted_gemini_models:
+    def __post_init__(self):
+        self.gemini_client = genai.Client(api_key=self.gemini_api_key) if self.gemini_api_key else None
+
+    def call_structured(self, prompt: str, schema_cls):
+        if self.gemini_client:
+            for g_model in self.gemini_models:
+                if g_model in self.exhausted_gemini:
+                    continue
+                for attempt in range(2):
+                    try:
+                        self.gemini_calls += 1
+                        resp = self.gemini_client.models.generate_content(
+                            model=g_model,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(
+                                response_mime_type="application/json",
+                                response_schema=schema_cls,
+                                temperature=0.1,
+                            ),
+                        )
+                        tok = getattr(getattr(resp, "usage_metadata", None), "total_token_count", 0) or 0
+                        record_ai_usage(self.database_url, g_model, "Google Gemini", calls_delta=1, tokens_delta=tok)
+                        validated = schema_cls.model_validate_json(resp.text)
+                        return validated, g_model
+                    except Exception as e:
+                        err = str(e)
+                        if "429" in err or "RESOURCE_EXHAUSTED" in err or "404" in err:
+                            self.exhausted_gemini.add(g_model)
+                            break
+                        if attempt == 0:
+                            time.sleep(2)
+                            continue
+                        break
+
+        if not self.groq_api_key:
+            return None, None
+
+        schema_json = json.dumps(schema_cls.model_json_schema())
+        for model_id in self.groq_models:
+            if model_id in self.exhausted_groq:
                 continue
             try:
-                gemini_calls_used += 1
-                resp = gemini_client.models.generate_content(
-                    model=g_model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=schema,
-                        temperature=0.1,
-                    ),
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {self.groq_api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model_id,
+                        "response_format": {"type": "json_object"},
+                        "temperature": 0.1,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": f"Return ONLY valid JSON matching this schema:\n{schema_json}",
+                            },
+                            {"role": "user", "content": prompt[:28000]},
+                        ],
+                    },
+                    timeout=55,
                 )
-                tok = getattr(getattr(resp, "usage_metadata", None), "total_token_count", 0) or 0
-                record_ai_usage(DATABASE_URL, g_model, "Google Gemini", calls_delta=1, tokens_delta=tok)
-                return json.loads(resp.text)
-            except Exception as e:
-                err = str(e)
-                if "429" in err or "RESOURCE_EXHAUSTED" in err or "404" in err:
-                    exhausted_gemini_models.add(g_model)
+                if resp.status_code in (429, 404):
+                    self.exhausted_groq.add(model_id)
                     continue
-                exhausted_gemini_models.add(g_model)
-
-    if not GROQ_API_KEY:
-        return None
-
-    schema_json = json.dumps(schema.model_json_schema())
-    for model_id in GROQ_MODELS:
-        if model_id in exhausted_groq_models:
-            continue
-        try:
-            resp = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-                json={
-                    "model": model_id,
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.1,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": f"Return ONLY valid JSON matching this schema:\n{schema_json}",
-                        },
-                        {"role": "user", "content": prompt[:18000]},
-                    ],
-                },
-                timeout=50,
-            )
-            if resp.status_code in (429, 404):
-                exhausted_groq_models.add(model_id)
+                resp.raise_for_status()
+                data = resp.json()
+                self.groq_calls += 1
+                tok = data.get("usage", {}).get("total_tokens", 0) or 0
+                record_ai_usage(self.database_url, model_id, "Groq", calls_delta=1, tokens_delta=tok)
+                time.sleep(1.5)
+                validated = schema_cls.model_validate_json(data["choices"][0]["message"]["content"])
+                return validated, model_id
+            except Exception as e:
+                print(f"    [groq warning {model_id}] {e}", flush=True)
                 continue
-            resp.raise_for_status()
-            data = resp.json()
-            groq_calls_used += 1
-            tok = data.get("usage", {}).get("total_tokens", 0) or 0
-            record_ai_usage(DATABASE_URL, model_id, "Groq", calls_delta=1, tokens_delta=tok)
-            time.sleep(2)
-            return json.loads(data["choices"][0]["message"]["content"])
-        except Exception:
-            continue
-    return None
+        return None, None
 
 
-def run_catalog_pipeline(conn, force_tickers: Optional[List[str]] = None, dry_run: bool = False):
-    conn = ensure_schema(conn)
+def _norm_quote(s: str) -> str:
+    return re.sub(r"\W+", " ", (s or "").lower()).strip()
+
+
+def _record_attempt(
+    conn,
+    ticker: str,
+    status: str,
+    error_msg: Optional[str] = None,
+    retry_hours: int = 72,
+    mark_crawled: bool = False,
+):
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE company_product_sources
+            SET last_attempt_at = NOW(),
+                last_status = %s,
+                last_error = %s,
+                last_crawled_at = CASE WHEN %s THEN NOW() ELSE last_crawled_at END,
+                next_retry_at = CASE WHEN %s THEN NULL ELSE NOW() + (%s || ' hours')::interval END
+            WHERE ticker = %s;
+            """,
+            (status, error_msg, mark_crawled, mark_crawled, str(retry_hours), ticker),
+        )
+
+
+def run_catalog_pipeline(
+    conn,
+    router: AIRouter,
+    force_tickers: Optional[List[str]] = None,
+    dry_run: bool = False,
+    refresh: bool = False,
+    batch_limit: int = 15,
+    max_pages: int = 16,
+):
+    if not dry_run:
+        ensure_schema(conn)
+
     alias_map, by_id = load_material_registry(conn)
     t2_vocab = ", ".join(sorted([cname for cname, tier, _ in by_id.values() if tier == "T2"]))
+    robots = RobotsCache()
 
     with conn.cursor() as cur:
         if force_tickers:
@@ -720,167 +1019,259 @@ def run_catalog_pipeline(conn, force_tickers: Optional[List[str]] = None, dry_ru
                 FROM equities_universe e
                 LEFT JOIN company_product_sources s ON s.ticker = e.ticker
                 WHERE s.last_crawled_at IS NULL
-                ORDER BY e.market_cap_usd DESC NULLS LAST, e.ticker ASC
+                  AND (s.next_retry_at IS NULL OR s.next_retry_at <= NOW())
+                ORDER BY s.last_attempt_at ASC NULLS FIRST, e.market_cap_usd DESC NULLS LAST, e.ticker ASC
                 LIMIT %s;
                 """,
-                (BATCH_LIMIT,),
+                (batch_limit,),
             )
         targets = cur.fetchall()
 
-    print(f"Crawling official product catalogs for {len(targets)} companies...", flush=True)
+    print(f"Crawling official product catalogs for {len(targets)} companies (dry_run={dry_run})...", flush=True)
     stats = Counter()
 
     for idx, (ticker, company_name, sub_sector) in enumerate(targets, start=1):
         print(f"\n[{idx}/{len(targets)}] {ticker} ({company_name})", flush=True)
-        domain, hubs = discover_product_hubs(conn, ticker, company_name)
-        if not domain or not hubs:
-            print(f"  No product catalog URLs discovered (domain={domain}).", flush=True)
-            stats["no_catalog"] += 1
-            continue
+        try:
+            domain, hubs, allowed_reg = discover_product_hubs(
+                conn, ticker, company_name, robots, refresh=refresh, dry_run=dry_run
+            )
+            if not domain or not hubs:
+                print(f"  No product catalog URLs discovered (domain={domain}).", flush=True)
+                stats["no_catalog"] += 1
+                if not dry_run and domain:
+                    _record_attempt(conn, ticker, "no_catalog", "No product URLs found", retry_hours=168)
+                continue
 
-        print(f"  Domain: {domain} | Seed hubs: {len(hubs)} (top: {hubs[0]})", flush=True)
-        crawled_corpus = crawl_company_catalog(domain, hubs)
-        if len(crawled_corpus) < 250:
-            print("  Crawled pages yielded insufficient product text.", flush=True)
-            stats["empty_crawl"] += 1
-            continue
+            print(f"  Domain: {domain} | Allowed: {sorted(allowed_reg)} | Seeds: {hubs}", flush=True)
+            crawled_corpus, visited_urls = crawl_company_catalog(
+                hubs, allowed_reg, robots, max_pages=max_pages
+            )
+            if len(crawled_corpus) < 250:
+                print("  Crawled pages yielded insufficient product text.", flush=True)
+                stats["empty_crawl"] += 1
+                if not dry_run:
+                    _record_attempt(conn, ticker, "empty_crawl", "Body text < 250 chars", retry_hours=72)
+                continue
 
-        prompt = f"""
-        You are an institutional advanced materials analyst auditing the official product catalog pages of {company_name} ({ticker}) | Sub-sector: {sub_sector}.
+            # ---------------------------------------------------------------
+            # STEP 1: Exhaustive SKU/Product Extraction (No Classification Yet)
+            # ---------------------------------------------------------------
+            extract_prompt = f"""
+            Extract EVERY commercial product, chemical, gas, glass, polymer, alloy, ceramic, wafer, or composite line listed on the crawled web pages for {company_name} ({ticker}).
+            - Do NOT merge distinct product lines or grades together.
+            - Copy `source_url` from the exact `URL:` header above the product, and copy `source_quote` VERBATIM from the page text.
 
-        TASK — TWO-STEP CATALOG AUDIT:
-        1. Scan ALL crawled pages below and list EVERY commercial product, chemical, gas, glass, polymer, alloy, ceramic, wafer, or composite line that {company_name} sells (`all_products_found`).
-        2. For each product, strictly evaluate `is_advanced_material`:
-           - Set `is_advanced_material = true` ONLY if it is a **Tier-2 (T2) engineered advanced material**—customer-process-qualified, high-purity, or specialty performance material:
-             * Semiconductor wafers, photoresists, CMP slurries, ALD/CVD precursors & ultra-high-purity electronic gases (NF3, SiH4, WF6, HBr, noble gases), specialty silicones, fluoropolymers.
-             * Structural composites, prepregs, ablatives, high-temperature ceramic/aerogel thermal insulation, additive manufacturing metal powders, thermal spray coatings, lightning-strike metallic mesh.
-             * Electronic glass fabrics (woven fiberglass cloth for PCBs), specialty optical glass/fibers, cathode/anode battery materials, NdFeB magnets, titanium/nickel superalloys, copper clad laminates.
-           - Set `is_advanced_material = false` for:
-             * Assembled downstream devices/components (T3): Liquid Crystal Display (LCD) panels, battery cells/packs, connectors, sensors, gaskets, O-rings, seals, machinery.
-             * Commodity construction, infrastructure, or bulk packaging materials (standard PVC pipe resin, POVAL/polyvinyl alcohol, cement, commodity polyethylene) unless explicitly high-purity electronic/battery grade.
-             * Raw ores/metals or unrefined feedstocks (T0/T1 like raw silicon metal, copper ore, bulk methanol).
-             * Generic category headers (`"Advanced Materials"`, `"Electronic Specialty and Advanced Materials"`).
-        3. Match `canonical_material` to an EXACT name from this T2 taxonomy list ONLY when chemically accurate:
-           [{t2_vocab}]
-           CRITICAL: NEVER force an inaccurate match (e.g., do NOT map Electronic Glass Fabrics to Optical Fiber, do NOT map Metal Powders to Metal Matrix Composites, do NOT map Coating Slurries to Structural Adhesives). When no exact match exists in the list, mint a clean, accurate Title Case canonical class name (e.g., `"Electronic Glass Fabrics"`, `"Additive Manufacturing Metal Powders"`, `"Thermal Spray and Protective Coatings"`).
-        4. Emit ONE entry per canonical material class (combine multiple grades or end-markets into `end_demand` and `performance_spec`).
+            CRAWLED PAGES:
+            {crawled_corpus}
+            """
+            extracted_batch, ext_model = router.call_structured(extract_prompt, RawExtractionBatch)
+            if not extracted_batch:
+                print("  AI providers exhausted during extraction — stopping.", flush=True)
+                break
 
-        CRAWLED PRODUCT CATALOG PAGES:
-        {crawled_corpus}
-        """
+            raw_items = extracted_batch.items
+            print(f"  Step 1 extracted {len(raw_items)} raw catalog items (model={ext_model}).", flush=True)
+            if not raw_items:
+                stats["empty_extraction"] += 1
+                if not dry_run:
+                    _record_attempt(conn, ticker, "empty_extraction", "0 items extracted", retry_hours=72)
+                continue
 
-        parsed = _call_ai(prompt, CatalogAuditBatch)
-        if not parsed:
-            print("  AI providers exhausted — stopping.", flush=True)
-            break
+            # ---------------------------------------------------------------
+            # STEP 2: Strict T2 Classification & Canonical Taxonomy Mapping
+            # ---------------------------------------------------------------
+            items_payload = json.dumps(
+                [
+                    {
+                        "raw_product_name": it.raw_product_name,
+                        "performance_spec": it.performance_spec,
+                        "end_demand": it.end_demand,
+                    }
+                    for it in raw_items
+                ],
+                indent=2,
+            )
+            classify_prompt = f"""
+            Classify each extracted product from {company_name} ({ticker}) | Sub-sector: {sub_sector}.
 
-        all_items = parsed.get("all_products_found", [])
-        kept_by_mid: Dict[int, dict] = {}
+            DECISION RUBRIC FOR `is_advanced_material`:
+            - TRUE (Tier-2 Engineered Materials): Customer-process-qualified, high-purity, or specialty performance materials:
+              * Semiconductor wafers, photoresists, CMP slurries, ALD/CVD precursors & UHP electronic gases, electronic glass fabrics (PCB fiberglass cloth), copper clad laminates.
+              * Specialty silicones, fluoropolymers, structural composites/prepregs, ablatives, ceramic/aerogel thermal insulation, atomized AM metal powders, thermal spray coatings, optical glass/fibers, battery cathode/anode active materials, NdFeB magnets, titanium/nickel superalloys.
+            - FALSE (Exclude):
+              * Assembled T3 devices/hardware: Liquid Crystal Display (LCD) panels, battery cells/packs, connectors, gaskets, O-rings, machinery.
+              * Commodity construction/packaging resins (standard PVC pipe resin, POVAL/polyvinyl alcohol, cement, bulk polyethylene).
+              * Unrefined T0/T1 raw feedstocks (raw silicon metal, copper ore, bulk methanol).
+              * Generic segment umbrellas (`"Advanced Materials"`, `"Metallic Materials"`, `"Electronic Specialty and Advanced Materials"`).
 
-        print(f"  Total catalog items scanned: {len(all_items)}", flush=True)
-        for item in all_items:
-            raw_name = (item.get("raw_product_name") or "").strip()
-            canon_label = (item.get("canonical_material") or "").strip()
-            is_adv = bool(item.get("is_advanced_material"))
+            CANONICAL TAXONOMY MATCHING:
+            - Match `canonical_material` to an EXACT entry in this T2 vocabulary ONLY when chemically accurate:
+              [{t2_vocab}]
+            - NEVER force an inaccurate match (e.g. Electronic Glass Fabrics != Optical Fiber; Atomized Metal Powders != Metal Matrix Composites; Coating Slurries != Structural Adhesives). If no exact match exists, provide a specific Title Case material class name.
 
-            if (
-                not is_adv
-                or not canon_label
-                or VAGUE_UMBRELLA_PRODUCT_RE.match(canon_label)
-                or VAGUE_UMBRELLA_PRODUCT_RE.match(raw_name)
-                or ASSEMBLED_T3_RE.search(raw_name)
-                or ASSEMBLED_T3_RE.search(canon_label)
-                or BARE_T0_T1_NAMES_RE.match(canon_label)
-            ):
-                stats["filtered_out"] += 1
+            EXTRACTED ITEMS:
+            {items_payload}
+            """
+            classified_batch, cls_model = router.call_structured(classify_prompt, ClassifiedBatch)
+            if not classified_batch:
+                print("  AI providers exhausted during classification — stopping.", flush=True)
+                break
+
+            cls_by_name = {c.raw_product_name.strip().lower(): c for c in classified_batch.classified}
+            norm_corpus = _norm_quote(crawled_corpus)
+
+            link_rows = []
+            review_candidates = []
+
+            for raw_it in raw_items:
+                cls_it = cls_by_name.get(raw_it.raw_product_name.strip().lower())
+                if not cls_it:
+                    continue
+
+                raw_name = raw_it.raw_product_name.strip()
+                canon_label = cls_it.canonical_material.strip()
+
+                # Pre-resolution guards
+                if (
+                    not cls_it.is_advanced_material
+                    or not canon_label
+                    or VAGUE_UMBRELLA_PRODUCT_RE.match(canon_label)
+                    or VAGUE_UMBRELLA_PRODUCT_RE.match(raw_name)
+                    or ASSEMBLED_T3_HEAD_NOUN_RE.search(raw_name)
+                    or ASSEMBLED_T3_HEAD_NOUN_RE.search(canon_label)
+                    or BARE_T0_T1_NAMES_RE.match(canon_label)
+                ):
+                    stats["filtered_out"] += 1
+                    print(
+                        f"    [FILTERED OUT] {raw_name} -> {cls_it.exclusion_reason or 'Non-T2 / Umbrella'}",
+                        flush=True,
+                    )
+                    continue
+
+                # Provenance verification
+                quote_ok = bool(raw_it.source_quote and _norm_quote(raw_it.source_quote) in norm_corpus)
+                url_ok = raw_it.source_url.rstrip("/") in {u.rstrip("/") for u in visited_urls}
+                if not quote_ok:
+                    stats["dropped_unverified_quote"] += 1
+                    print(f"    [DROPPED UNVERIFIED QUOTE] {raw_name}", flush=True)
+                    continue
+                confidence = "high" if (quote_ok and url_ok) else "low"
+
+                # Resolve against existing T2 registry ONLY (no free-text minting drift)
+                resolved = resolve_existing_t2(canon_label, alias_map)
+                if not resolved:
+                    stats["queued_for_taxonomy_review"] += 1
+                    print(
+                        f"    [REVIEW QUEUE] {raw_name} (proposed novel T2: {canon_label} | conf={confidence})",
+                        flush=True,
+                    )
+                    review_candidates.append((
+                        canon_label,
+                        cls_it.material_group or "Engineered Materials",
+                        ticker,
+                        raw_name[:160],
+                        raw_it.source_quote[:400],
+                    ))
+                    continue
+
+                mid, cname, db_tier = resolved
+                # Post-resolution guards (catches umbrella aliases in DB)
+                if db_tier != "T2" or VAGUE_UMBRELLA_PRODUCT_RE.match(cname):
+                    stats["filtered_out"] += 1
+                    print(f"    [FILTERED POST-RESOLVE] {raw_name} (resolved={cname}, tier={db_tier})", flush=True)
+                    continue
+
+                clean_prod = raw_name if not VAGUE_UMBRELLA_PRODUCT_RE.match(raw_name) else cname
+                source_url_clean = raw_it.source_url if url_ok else hubs[0]
                 print(
-                    f"    [FILTERED OUT] {raw_name or canon_label} -> {item.get('exclusion_reason') or 'Non-T2 / T3 Assembly / Umbrella'}",
+                    f"    [KEPT T2] {clean_prod} -> {cname} (conf={confidence}, model={cls_model})",
                     flush=True,
                 )
+                link_rows.append((
+                    ticker,
+                    mid,
+                    "sells",
+                    clean_prod[:160],
+                    sub_sector or "Advanced Materials",
+                    raw_it.performance_spec,
+                    raw_it.end_demand,
+                    f"Product Catalog ({source_url_clean[:170]})",
+                    raw_it.source_quote[:400],
+                    confidence,
+                ))
+
+            # Deduplicate (ticker, mid, role, product_name) within batch
+            deduped_links = list(
+                {(r[0], r[1], r[2], r[3]): r for r in link_rows}.values()
+            )
+
+            if dry_run:
+                stats["dry_run_kept"] += len(deduped_links)
                 continue
 
-            resolved = mint_or_get_t2_material(
-                conn,
-                alias_map,
-                by_id,
-                canon_label,
-                item.get("material_group") or "Engineered Materials",
-            )
-            if not resolved:
-                continue
+            # Atomic transaction scoped strictly to Product Catalog rows
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    if deduped_links:
+                        cur.execute(
+                            """
+                            DELETE FROM company_material_links
+                            WHERE ticker = %s
+                              AND role = 'sells'
+                              AND source_section LIKE 'Product Catalog%%';
+                            """,
+                            (ticker,),
+                        )
+                        cur.executemany(
+                            """
+                            INSERT INTO company_material_links (
+                                ticker, material_id, role, product_name, business_unit,
+                                performance_spec, end_demand, source_section, source_quote, confidence
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (ticker, material_id, role, COALESCE(product_name, '')) DO UPDATE SET
+                                business_unit = EXCLUDED.business_unit,
+                                performance_spec = COALESCE(EXCLUDED.performance_spec, company_material_links.performance_spec),
+                                end_demand = COALESCE(EXCLUDED.end_demand, company_material_links.end_demand),
+                                source_section = EXCLUDED.source_section,
+                                source_quote = EXCLUDED.source_quote,
+                                confidence = EXCLUDED.confidence,
+                                updated_at = NOW();
+                            """,
+                            deduped_links,
+                        )
 
-            mid, cname, db_tier = resolved
-            if db_tier != "T2":
-                stats["filtered_out"] += 1
-                continue
+                    for prop_name, mgroup, tk, s_prod, s_quote in review_candidates:
+                        cur.execute(
+                            """
+                            INSERT INTO taxonomy_review_queue (
+                                proposed_name, material_group, sample_ticker, sample_product, sample_quote
+                            ) VALUES (%s, %s, %s, %s, %s)
+                            ON CONFLICT (proposed_name) DO UPDATE SET
+                                seen_count = taxonomy_review_queue.seen_count + 1,
+                                sample_ticker = EXCLUDED.sample_ticker,
+                                sample_product = EXCLUDED.sample_product,
+                                sample_quote = EXCLUDED.sample_quote,
+                                updated_at = NOW();
+                            """,
+                            (prop_name, mgroup, tk, s_prod, s_quote),
+                        )
 
-            clean_prod = raw_name if raw_name and not VAGUE_UMBRELLA_PRODUCT_RE.match(raw_name) else cname
-            print(f"    [KEPT T2] {clean_prod} (canonical: {cname})", flush=True)
+                    _record_attempt(conn, ticker, "ok", None, retry_hours=720, mark_crawled=True)
 
-            if mid not in kept_by_mid:
-                kept_by_mid[mid] = {
-                    "canonical_name": cname,
-                    "product_name": clean_prod[:160],
-                    "performance_spec": item.get("performance_spec"),
-                    "end_demand": item.get("end_demand"),
-                    "source_url": (item.get("source_url") or hubs[0])[:200],
-                    "source_quote": (item.get("source_quote") or clean_prod)[:400],
-                }
-            else:
-                existing_ed = kept_by_mid[mid].get("end_demand") or ""
-                new_ed = item.get("end_demand") or ""
-                if new_ed and new_ed.lower() not in existing_ed.lower():
-                    kept_by_mid[mid]["end_demand"] = f"{existing_ed}, {new_ed}".strip(", ")[:240]
+            stats["saved_t2"] += len(deduped_links)
 
-        if dry_run:
-            stats["dry_run_kept"] += len(kept_by_mid)
-            continue
-
-        link_rows = [
-            (
-                ticker,
-                mid,
-                "sells",
-                meta["product_name"],
-                sub_sector or "Advanced Materials",
-                meta["performance_spec"],
-                meta["end_demand"],
-                f"Product Catalog ({meta['source_url']})",
-                meta["source_quote"],
-                "high",
-            )
-            for mid, meta in kept_by_mid.items()
-        ]
-
-        with conn.cursor() as cur:
-            if link_rows:
-                cur.execute("DELETE FROM company_material_links WHERE ticker = %s AND role = 'sells';", (ticker,))
-                cur.executemany(
-                    """
-                    INSERT INTO company_material_links (
-                        ticker, material_id, role, product_name, business_unit,
-                        performance_spec, end_demand, source_section, source_quote, confidence
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (ticker, material_id, role, COALESCE(product_name, '')) DO UPDATE SET
-                        business_unit = EXCLUDED.business_unit,
-                        performance_spec = COALESCE(EXCLUDED.performance_spec, company_material_links.performance_spec),
-                        end_demand = COALESCE(EXCLUDED.end_demand, company_material_links.end_demand),
-                        source_section = EXCLUDED.source_section,
-                        source_quote = EXCLUDED.source_quote,
-                        confidence = 'high',
-                        updated_at = NOW();
-                    """,
-                    link_rows,
-                )
-            cur.execute(
-                "UPDATE company_product_sources SET last_crawled_at = NOW() WHERE ticker = %s;",
-                (ticker,),
-            )
-        conn.commit()
-        stats["saved_t2"] += len(link_rows)
+        except Exception as exc:
+            stats["company_errors"] += 1
+            print(f"  [COMPANY ERROR] {ticker}: {exc}", flush=True)
+            if not dry_run:
+                try:
+                    _record_attempt(conn, ticker, "error", str(exc)[:300], retry_hours=24, mark_crawled=False)
+                except Exception:
+                    pass
 
     print(
-        f"\nCatalog crawl complete (Gemini calls={gemini_calls_used}, Groq calls={groq_calls_used}). "
+        f"\nCatalog crawl complete (Gemini calls={router.gemini_calls}, Groq calls={router.groq_calls}). "
         f"Stats: {dict(stats)}",
         flush=True,
     )
@@ -888,14 +1279,32 @@ def run_catalog_pipeline(conn, force_tickers: Optional[List[str]] = None, dry_ru
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Discover and crawl official advanced materials product pages.")
-    parser.add_argument("--tickers", type=str, default="", help="Comma-separated tickers (e.g., MMM,LIN,AI.PA,GLW,1303.TW).")
-    parser.add_argument("--dry-run", action="store_true", help="Print discovered & filtered products without writing to DB.")
+    parser.add_argument("--tickers", type=str, default="", help="Comma-separated tickers (e.g. MMM,LIN,AI.PA,GLW,1303.TW).")
+    parser.add_argument("--dry-run", action="store_true", help="Read-only run: logs results without writing to DB.")
+    parser.add_argument("--refresh", action="store_true", help="Ignore cached hubs and re-discover URLs.")
     args = parser.parse_args()
 
-    conn = connect_db()
+    db_url = os.environ["DATABASE_URL"]
+    router = AIRouter(
+        database_url=db_url,
+        gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),
+        groq_api_key=os.environ.get("GROQ_API_KEY", ""),
+    )
+    batch_limit = int(os.environ.get("CATALOG_BATCH_LIMIT", "15"))
+    max_pages = int(os.environ.get("MAX_PAGES_PER_COMPANY", "16"))
+
+    conn = connect_db(db_url)
     try:
         forced = [t.strip().upper() for t in args.tickers.split(",") if t.strip()] or None
-        run_catalog_pipeline(conn, force_tickers=forced, dry_run=args.dry_run)
+        run_catalog_pipeline(
+            conn,
+            router,
+            force_tickers=forced,
+            dry_run=args.dry_run,
+            refresh=args.refresh,
+            batch_limit=batch_limit,
+            max_pages=max_pages,
+        )
     finally:
         if conn and not conn.closed:
             conn.close()
