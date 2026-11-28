@@ -33,7 +33,8 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install beautifulsoup4 ddgs yfinance google-genai pydantic "psycopg[binary]" requests
+          pip install beautifulsoup4 ddgs yfinance google-genai pydantic "psycopg[binary]" requests playwright
+          playwright install --with-deps chromium
       - name: Run Official Product Catalog Crawler
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
