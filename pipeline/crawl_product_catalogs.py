@@ -741,7 +741,7 @@ def _extract_page_content(
 
 
 def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]:
-    """Renders a single JS-heavy page via Playwright; returns (html, final_url, status_note)."""
+    """Bounded headless Chromium fallback (12s max per page, domcontentloaded)."""
     if browser is None:
         return None, url, "playwright_unavailable"
     context = None
@@ -752,7 +752,14 @@ def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]
             locale="en-US",
         )
         page = context.new_page()
-        resp = page.goto(url, wait_until="networkidle", timeout=25000)
+        # Block heavy media/fonts/analytics to avoid network stalls
+        page.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("image", "media", "font", "stylesheet")
+            else route.continue_(),
+        )
+        resp = page.goto(url, wait_until="domcontentloaded", timeout=12000)
         status = resp.status if resp else 0
         if status >= 400:
             return None, page.url, f"pw_http_{status}"
@@ -772,11 +779,11 @@ def crawl_company_catalog(
     seed_urls: List[str],
     allowed_reg: Set[str],
     robots: RobotsCache,
-    max_pages: int = 16,
+    max_pages: int = 12,
 ) -> Tuple[str, Set[str]]:
     """
-    Crawls up to `max_pages` within seed scopes, returning (combined_corpus, visited_final_urls).
-    Decides per page whether static HTTP yielded enough body content or needs Playwright.
+    Crawls up to `max_pages` within seed scopes with a hard 90-second per-company time cap
+    and max 3 Playwright renders so one slow site never stalls the batch.
     """
     scopes = _seed_scope_prefixes(seed_urls)
     visited: Set[str] = set()
@@ -786,9 +793,15 @@ def crawl_company_catalog(
 
     pw_ctx = None
     browser = None
+    pw_renders_used = 0
+    started_at = time.monotonic()
 
     try:
         while queue and len(visited) < max_pages:
+            if time.monotonic() - started_at > 90:
+                print("    [time cap 90s reached — moving to extraction]", flush=True)
+                break
+
             url = queue.pop(0)
             is_en, canon = inspect_locale_and_canonical_path(url)
             if not is_en or url in visited or canon in seen_canon:
@@ -805,7 +818,7 @@ def crawl_company_catalog(
             fetch_reason = "init"
 
             try:
-                resp = requests.get(url, headers=HTTP_HEADERS, timeout=14, allow_redirects=True)
+                resp = requests.get(url, headers=HTTP_HEADERS, timeout=10, allow_redirects=True)
                 final_url = resp.url
                 if not is_allowed_host(final_url, allowed_reg):
                     print(f"    [redirect off-domain] {url} -> {final_url}", flush=True)
@@ -824,11 +837,12 @@ def crawl_company_catalog(
             if html:
                 cleaned, children, body_len = _extract_page_content(html, final_url, allowed_reg, scopes)
 
-            # Per-page JS/bot-block trigger: if HTTP failed or main body (excluding nav) < 350 chars
-            if body_len < 350 and sync_playwright is not None:
+            # Bounded Playwright fallback: max 3 renders per company
+            if body_len < 350 and sync_playwright is not None and pw_renders_used < 3:
                 if browser is None:
                     pw_ctx = sync_playwright().start()
                     browser = pw_ctx.chromium.launch(headless=True)
+                pw_renders_used += 1
                 pw_html, pw_final, pw_note = _render_page_playwright(browser, url)
                 if pw_html and is_allowed_host(pw_final, allowed_reg):
                     final_url = pw_final
@@ -847,7 +861,7 @@ def crawl_company_catalog(
                     if c_en and child not in visited and c_canon not in seen_canon and child not in queue:
                         queue.append(child)
 
-            time.sleep(0.3)
+            time.sleep(0.25)
     finally:
         if browser:
             try:
