@@ -1044,9 +1044,11 @@ class AIRouter:
     database_url: str
     gemini_api_key: str
     groq_api_key: str
-    gemini_models: List[str] = field(default_factory=lambda: ["gemini-2.5-flash", "gemini-2.5-flash-lite"])
+    gemini_models: List[str] = field(
+        default_factory=lambda: ["gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"]
+    )
     groq_models: List[str] = field(
-        default_factory=lambda: ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "qwen/qwen3-32b"]
+        default_factory=lambda: ["llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct"]
     )
     exhausted_gemini: Set[str] = field(default_factory=set)
     exhausted_groq: Set[str] = field(default_factory=set)
@@ -1110,9 +1112,9 @@ class AIRouter:
                         "messages": [
                             {
                                 "role": "system",
-                                "content": f"Return ONLY valid JSON matching this schema:\n{schema_json}",
+                                "content": f"Output valid JSON strictly conforming to this JSON Schema:\n{schema_json}",
                             },
-                            {"role": "user", "content": prompt[:24000]},
+                            {"role": "user", "content": f"Return JSON.\n{prompt[:16000]}"},
                         ],
                     },
                     timeout=(10, 30),
