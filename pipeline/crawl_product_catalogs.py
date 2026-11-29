@@ -1013,18 +1013,31 @@ def run_catalog_pipeline(
                 (force_tickers,),
             )
         else:
-            cur.execute(
-                """
-                SELECT e.ticker, e.company_name, e.sub_sector
-                FROM equities_universe e
-                LEFT JOIN company_product_sources s ON s.ticker = e.ticker
-                WHERE s.last_crawled_at IS NULL
-                  AND (s.next_retry_at IS NULL OR s.next_retry_at <= NOW())
-                ORDER BY s.last_attempt_at ASC NULLS FIRST, e.market_cap_usd DESC NULLS LAST, e.ticker ASC
-                LIMIT %s;
-                """,
-                (batch_limit,),
-            )
+            if dry_run:
+                cur.execute(
+                    """
+                    SELECT e.ticker, e.company_name, e.sub_sector
+                    FROM equities_universe e
+                    LEFT JOIN company_product_sources s ON s.ticker = e.ticker
+                    WHERE s.last_crawled_at IS NULL
+                    ORDER BY e.market_cap_usd DESC NULLS LAST, e.ticker ASC
+                    LIMIT %s;
+                    """,
+                    (batch_limit,),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT e.ticker, e.company_name, e.sub_sector
+                    FROM equities_universe e
+                    LEFT JOIN company_product_sources s ON s.ticker = e.ticker
+                    WHERE s.last_crawled_at IS NULL
+                      AND (s.next_retry_at IS NULL OR s.next_retry_at <= NOW())
+                    ORDER BY s.last_attempt_at ASC NULLS FIRST, e.market_cap_usd DESC NULLS LAST, e.ticker ASC
+                    LIMIT %s;
+                    """,
+                    (batch_limit,),
+                )
         targets = cur.fetchall()
 
     print(f"Crawling official product catalogs for {len(targets)} companies (dry_run={dry_run})...", flush=True)
