@@ -7,7 +7,7 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
@@ -72,7 +72,7 @@ SEED_CATALOG_URLS: Dict[str, List[str]] = {
     ],
 }
 
-# Specific product/material path keywords (tightened to avoid generic noise)
+# Specific product/material path keywords
 PRODUCT_URL_INCLUDE_RE = re.compile(
     r"(^|/)(products?|prodcate|product-materials|materials?|chemicals?|polymers?|semiconductor|metals?|alloys?|ceramics?|coatings?|specialty|advanced|catalog|offer-brands|our-brands|gases|optical|optics|atomization|p/c)(/|$|-|_|\.|%20)",
     re.IGNORECASE,
@@ -89,7 +89,10 @@ NON_EN_LOCALE_RE = re.compile(
     r"^(de|fr|ja|jp|zh|cn|es|pt|ko|kr|it|ru|ar|nl|sv|pl|tr)(?:[-_][a-z]{2,4})?$",
     re.IGNORECASE,
 )
-EN_LOCALE_RE = re.compile(r"^(en(?:[-_][a-z]{2})?|enus|worldwide|global|emea|americas|apac|au|us|uk)$", re.IGNORECASE)
+EN_LOCALE_RE = re.compile(
+    r"^(en(?:[-_][a-z]{2})?|enus|worldwide|global|emea|americas|apac|au|us|uk)$",
+    re.IGNORECASE,
+)
 
 # Reject generic segment umbrellas that are not specific physical materials
 _UMBRELLA_ADJ = (
@@ -111,6 +114,13 @@ ASSEMBLED_T3_HEAD_NOUN_RE = re.compile(
 BARE_T0_T1_NAMES_RE = re.compile(
     r"^\s*(silicon|metallurgical\s+silicon|polysilicon|lithium|cobalt|nickel|"
     r"graphite|copper|titanium|aluminum|quartz|silica|rare\s+earths?)\s*$",
+    re.IGNORECASE,
+)
+
+PDF_LINK_RE = re.compile(r"\.pdf(?:$|\?)", re.IGNORECASE)
+SDS_HINT_RE = re.compile(r"\b(sds|msds|psds|safety\s+data\s+sheet)\b", re.IGNORECASE)
+TDS_HINT_RE = re.compile(
+    r"\b(tds|technical\s+data\s+sheet|spec(?:ification)?\s+sheet|datasheet|product\s+data)\b",
     re.IGNORECASE,
 )
 
@@ -166,7 +176,6 @@ def inspect_locale_and_canonical_path(url: str) -> Tuple[bool, str]:
         decoded = unquote(seg)
         if NON_EN_LOCALE_RE.match(decoded):
             return False, url
-        # Strip leading region/English locale segments (e.g. /worldwide/en/ or /en_US/)
         if idx <= 2 and EN_LOCALE_RE.match(decoded):
             continue
         kept_segs.append(seg.lower())
@@ -178,7 +187,6 @@ def is_excluded_path(url: str) -> bool:
     segs = [unquote(s).lower() for s in urlparse(url).path.split("/") if s]
     if not segs:
         return False
-    # Check final 2 segments only so /about-us/our-expertise/advanced-material-technologies is NOT blocked
     tail = segs[-2:]
     return any(TERMINAL_EXCLUDE_SEGMENT_RE.match(s) for s in tail)
 
@@ -198,7 +206,7 @@ class RobotsCache:
         sitemaps: List[str] = []
         robots_url = f"{origin}/robots.txt"
         try:
-            resp = requests.get(robots_url, headers=HTTP_HEADERS, timeout=10)
+            resp = requests.get(robots_url, headers=HTTP_HEADERS, timeout=4)
             if resp.status_code == 200:
                 lines = resp.text.splitlines()
                 rp.parse(lines)
@@ -294,6 +302,21 @@ def ensure_schema(conn):
         )
         cur.execute(
             """
+            CREATE TABLE IF NOT EXISTS product_datasheets (
+              id SERIAL PRIMARY KEY,
+              ticker TEXT NOT NULL,
+              product_name TEXT NOT NULL,
+              doc_type TEXT NOT NULL CHECK (doc_type IN ('TDS', 'SDS', 'Brochure')),
+              title TEXT NOT NULL,
+              pdf_url TEXT NOT NULL,
+              cas_numbers JSONB NOT NULL DEFAULT '[]'::jsonb,
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+              UNIQUE (ticker, product_name, pdf_url)
+            );
+            """
+        )
+        cur.execute(
+            """
             ALTER TABLE company_material_links
             ADD COLUMN IF NOT EXISTS target_product TEXT;
             """
@@ -301,7 +324,6 @@ def ensure_schema(conn):
 
 
 def normalize_alias_key(raw: str) -> str:
-    # Strip balanced parenthetical notes only; keep text if '(' is unmatched
     s = re.sub(r"\s*\([^)]*\)", " ", (raw or "").strip())
     s = s.replace(".", "").replace("&", " and ").replace("/", " and ")
     return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
@@ -382,13 +404,13 @@ def _discover_from_sitemaps(domain: str, allowed_reg: Set[str], robots: RobotsCa
     visited_sm: Set[str] = set()
     found: List[str] = []
 
-    while queue and len(visited_sm) < 12 and len(found) < 50:
+    while queue and len(visited_sm) < 8 and len(found) < 40:
         sm_url = queue.pop(0)
         if sm_url in visited_sm or not robots.can_fetch(sm_url):
             continue
         visited_sm.add(sm_url)
         try:
-            resp = requests.get(sm_url, headers=HTTP_HEADERS, timeout=12, stream=True)
+            resp = requests.get(sm_url, headers=HTTP_HEADERS, timeout=8, stream=True)
             if resp.status_code != 200:
                 continue
             raw_bytes = resp.raw.read(4 * 1024 * 1024, decode_content=True)
@@ -403,7 +425,6 @@ def _discover_from_sitemaps(domain: str, allowed_reg: Set[str], robots: RobotsCa
 
             locs = re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", xml_text, re.IGNORECASE)
             child_sitemaps = [u for u in locs if u.lower().endswith((".xml", ".xml.gz"))]
-            # Prioritize product/catalog child sitemaps first
             child_sitemaps.sort(
                 key=lambda u: 0 if re.search(r"product|catalog|material|chem|electr", u, re.I) else 1
             )
@@ -443,7 +464,7 @@ def _discover_from_homepage_and_satellites(
         if not robots.can_fetch(base):
             continue
         try:
-            resp = requests.get(base, headers=HTTP_HEADERS, timeout=15, allow_redirects=True)
+            resp = requests.get(base, headers=HTTP_HEADERS, timeout=10, allow_redirects=True)
             if resp.status_code != 200:
                 print(f"    [homepage {resp.status_code}] {base}", flush=True)
                 continue
@@ -459,7 +480,6 @@ def _discover_from_homepage_and_satellites(
                 link_reg = registrable_domain(href)
                 host_clean = re.sub(r"[^a-z0-9]", "", parsed.netloc.lower())
 
-                # Satellite-domain discovery: accept off-domain corporate sites containing the company brand token
                 if link_reg not in allowed_reg:
                     if any(tok in host_clean for tok in brand_toks) and not is_excluded_path(href):
                         allowed_reg.add(link_reg)
@@ -519,7 +539,7 @@ def _discover_from_search(company_name: str, domain: str, brand_toks: Set[str], 
                     "https://google.serper.dev/search",
                     headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
                     json={"q": q, "num": 10},
-                    timeout=15,
+                    timeout=12,
                 )
                 resp.raise_for_status()
                 for item in resp.json().get("organic", []):
@@ -541,7 +561,7 @@ def _discover_from_search(company_name: str, domain: str, brand_toks: Set[str], 
                             urls.append(link)
                 if len(urls) >= 4:
                     break
-                time.sleep(1.0)
+                time.sleep(0.8)
             except Exception as e:
                 print(f"    [ddgs warning] {e}", flush=True)
 
@@ -609,7 +629,6 @@ def discover_product_hubs(
         return (has_kw, abs(len(segs) - 2))
 
     urls.sort(key=_hub_score)
-    # Keep top 5 seeds so crawl budget is reserved for child product pages
     top_hubs = urls[:5]
 
     if not dry_run:
@@ -635,7 +654,6 @@ def _seed_scope_prefixes(seed_urls: List[str]) -> List[Tuple[str, str]]:
         p = urlparse(u)
         host = normalize_host(u)
         segs = [s for s in p.path.split("/") if s]
-        # Keep up to first 2 non-locale segments as scope prefix
         non_loc = [s for s in segs if not EN_LOCALE_RE.match(unquote(s))]
         prefix = "/" + "/".join(non_loc[:2]).lower() if non_loc else "/"
         scopes.append((host, prefix))
@@ -653,17 +671,44 @@ def _within_seed_scope(url: str, scopes: List[Tuple[str, str]]) -> bool:
     return False
 
 
+def _extract_pdf_links_from_soup(
+    soup: BeautifulSoup,
+    page_url: str,
+    allowed_reg: Set[str],
+) -> List[Dict[str, str]]:
+    docs: List[Dict[str, str]] = []
+    seen: Set[str] = set()
+    for a in soup.find_all("a", href=True):
+        href = urljoin(page_url, a["href"]).split("#")[0]
+        if not PDF_LINK_RE.search(href) or href in seen:
+            continue
+        if not is_allowed_host(href, allowed_reg):
+            continue
+        seen.add(href)
+        anchor = re.sub(r"\s+", " ", a.get_text(" ", strip=True)) or href.rsplit("/", 1)[-1]
+        combined = f"{anchor} {unquote(href)}"
+        if SDS_HINT_RE.search(combined):
+            doc_type = "SDS"
+        elif TDS_HINT_RE.search(combined):
+            doc_type = "TDS"
+        else:
+            doc_type = "Brochure"
+        docs.append({"doc_type": doc_type, "title": anchor[:180], "pdf_url": href})
+    return docs
+
+
 def _extract_page_content(
     html: str,
     page_url: str,
     allowed_reg: Set[str],
     scopes: List[Tuple[str, str]],
-) -> Tuple[str, List[str], int]:
+) -> Tuple[str, List[str], List[Dict[str, str]], int]:
     """
-    Extracts structured body text + navigation/facet labels before decomposing nav/aside.
-    Returns (formatted_text, scoped_child_urls, main_body_char_count).
+    Extracts structured body text, scoped child links, and TDS/SDS PDF links.
+    Returns (formatted_text, scoped_child_urls, pdf_docs, main_body_char_count).
     """
     soup = BeautifulSoup(html, "html.parser")
+    pdf_docs = _extract_pdf_links_from_soup(soup, page_url, allowed_reg)
     child_links: List[str] = []
 
     for a in soup.find_all("a", href=True):
@@ -675,17 +720,19 @@ def _extract_page_content(
             is_allowed_host(href, allowed_reg)
             and is_en
             and not is_excluded_path(href)
-            and not href.lower().endswith((".pdf", ".jpg", ".png", ".zip"))
-            and (_within_seed_scope(href, scopes) or PRODUCT_URL_INCLUDE_RE.search(urlparse(href).path))
+            and not PDF_LINK_RE.search(href)
+            and not href.lower().endswith((".jpg", ".png", ".zip"))
+            and _within_seed_scope(href, scopes)
         ):
             child_links.append(href)
 
-    # Capture product taxonomy/facet labels from nav/aside before decomposing them
     nav_labels: List[str] = []
     for nav_el in soup.find_all(["nav", "aside"]):
         for a in nav_el.find_all("a"):
             lbl = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
-            if 3 <= len(lbl) <= 90 and not re.search(r"^(home|about|contact|careers|news|investors|login|search)$", lbl, re.I):
+            if 3 <= len(lbl) <= 90 and not re.search(
+                r"^(home|about|contact|careers|news|investors|login|search)$", lbl, re.I
+            ):
                 nav_labels.append(lbl)
 
     for tag in soup(["script", "style", "noscript", "header", "footer", "nav", "aside", "svg"]):
@@ -710,38 +757,11 @@ def _extract_page_content(
         nav_block = "\n[NAVIGATION / FACET CATEGORIES]: " + " | ".join(list(dict.fromkeys(nav_labels))[:40])
 
     full_text = f"URL: {page_url}\nTITLE: {title}{nav_block}\n{body_text}"
-    return full_text[:9000], list(dict.fromkeys(child_links)), len(body_text)
-    
-    # Capture TDS & SDS PDF Links
-    
-    PDF_LINK_RE = re.compile(r"\.pdf(?:$|\?)", re.IGNORECASE)
-    SDS_HINT_RE = re.compile(r"\b(sds|msds|psds|safety\s+data\s+sheet)\b", re.IGNORECASE)
-    TDS_HINT_RE = re.compile(r"\b(tds|technical\s+data\s+sheet|spec(?:ification)?\s+sheet|datasheet|product\s+data)\b", re.IGNORECASE)
-
-    def extract_pdf_links_from_soup(soup: BeautifulSoup, page_url: str, allowed_reg: Set[str]) -> List[Dict[str, str]]:
-        docs: List[Dict[str, str]] = []
-        seen: Set[str] = set()
-        for a in soup.find_all("a", href=True):
-            href = urljoin(page_url, a["href"]).split("#")[0]
-            if not PDF_LINK_RE.search(href) or href in seen:
-                continue
-            if not is_allowed_host(href, allowed_reg):
-                continue
-            seen.add(href)
-            anchor = re.sub(r"\s+", " ", a.get_text(" ", strip=True)) or href.rsplit("/", 1)[-1]
-            combined = f"{anchor} {unquote(href)}"
-            if SDS_HINT_RE.search(combined):
-                doc_type = "SDS"
-            elif TDS_HINT_RE.search(combined):
-                doc_type = "TDS"
-            else:
-                doc_type = "Brochure"
-            docs.append({"doc_type": doc_type, "title": anchor[:180], "pdf_url": href})
-        return docs
+    return full_text[:9000], list(dict.fromkeys(child_links)), pdf_docs, len(body_text)
 
 
 def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]:
-    """Bounded headless Chromium fallback (12s max per page, domcontentloaded)."""
+    """Bounded headless Chromium fallback (10s max per page, domcontentloaded)."""
     if browser is None:
         return None, url, "playwright_unavailable"
     context = None
@@ -752,18 +772,17 @@ def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]
             locale="en-US",
         )
         page = context.new_page()
-        # Block heavy media/fonts/analytics to avoid network stalls
         page.route(
             "**/*",
             lambda route: route.abort()
             if route.request.resource_type in ("image", "media", "font", "stylesheet")
             else route.continue_(),
         )
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=12000)
+        resp = page.goto(url, wait_until="domcontentloaded", timeout=10000)
         status = resp.status if resp else 0
         if status >= 400:
             return None, page.url, f"pw_http_{status}"
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(1000)
         return page.content(), page.url, f"pw_ok_{status}"
     except Exception as e:
         return None, url, f"pw_err:{type(e).__name__}"
@@ -779,17 +798,19 @@ def crawl_company_catalog(
     seed_urls: List[str],
     allowed_reg: Set[str],
     robots: RobotsCache,
-    max_pages: int = 12,
-) -> Tuple[str, Set[str]]:
+    max_pages: int = 10,
+) -> Tuple[str, Set[str], List[Dict[str, str]]]:
     """
-    Crawls up to `max_pages` within seed scopes with a hard 90-second per-company time cap
+    Crawls up to `max_pages` within seed scopes with a hard 60-second per-company cap
     and max 3 Playwright renders so one slow site never stalls the batch.
+    Returns (combined_corpus, visited_final_urls, collected_pdf_docs).
     """
     scopes = _seed_scope_prefixes(seed_urls)
     visited: Set[str] = set()
     seen_canon: Set[str] = set()
     queue: List[str] = list(seed_urls)
     page_texts: List[str] = []
+    all_pdfs: List[Dict[str, str]] = []
 
     pw_ctx = None
     browser = None
@@ -798,8 +819,8 @@ def crawl_company_catalog(
 
     try:
         while queue and len(visited) < max_pages:
-            if time.monotonic() - started_at > 90:
-                print("    [time cap 90s reached — moving to extraction]", flush=True)
+            if time.monotonic() - started_at > 60:
+                print("    [time cap 60s reached — moving to extraction]", flush=True)
                 break
 
             url = queue.pop(0)
@@ -818,7 +839,7 @@ def crawl_company_catalog(
             fetch_reason = "init"
 
             try:
-                resp = requests.get(url, headers=HTTP_HEADERS, timeout=10, allow_redirects=True)
+                resp = requests.get(url, headers=HTTP_HEADERS, timeout=8, allow_redirects=True)
                 final_url = resp.url
                 if not is_allowed_host(final_url, allowed_reg):
                     print(f"    [redirect off-domain] {url} -> {final_url}", flush=True)
@@ -833,11 +854,13 @@ def crawl_company_catalog(
 
             cleaned = ""
             children: List[str] = []
+            page_pdfs: List[Dict[str, str]] = []
             body_len = 0
             if html:
-                cleaned, children, body_len = _extract_page_content(html, final_url, allowed_reg, scopes)
+                cleaned, children, page_pdfs, body_len = _extract_page_content(
+                    html, final_url, allowed_reg, scopes
+                )
 
-            # Bounded Playwright fallback: max 3 renders per company
             if body_len < 350 and sync_playwright is not None and pw_renders_used < 3:
                 if browser is None:
                     pw_ctx = sync_playwright().start()
@@ -846,22 +869,25 @@ def crawl_company_catalog(
                 pw_html, pw_final, pw_note = _render_page_playwright(browser, url)
                 if pw_html and is_allowed_host(pw_final, allowed_reg):
                     final_url = pw_final
-                    cleaned, children, body_len = _extract_page_content(pw_html, final_url, allowed_reg, scopes)
+                    cleaned, children, page_pdfs, body_len = _extract_page_content(
+                        pw_html, final_url, allowed_reg, scopes
+                    )
                     fetch_reason = f"{fetch_reason}->{pw_note}"
                 else:
                     fetch_reason = f"{fetch_reason}->{pw_note}"
 
             visited.add(final_url)
-            print(f"    [{fetch_reason}] body={body_len}c | {final_url}", flush=True)
+            print(f"    [{fetch_reason}] body={body_len}c | pdfs={len(page_pdfs)} | {final_url}", flush=True)
 
             if body_len >= 120:
                 page_texts.append(cleaned)
+                all_pdfs.extend(page_pdfs)
                 for child in children:
                     c_en, c_canon = inspect_locale_and_canonical_path(child)
                     if c_en and child not in visited and c_canon not in seen_canon and child not in queue:
                         queue.append(child)
 
-            time.sleep(0.25)
+            time.sleep(0.2)
     finally:
         if browser:
             try:
@@ -874,7 +900,8 @@ def crawl_company_catalog(
             except Exception:
                 pass
 
-    return "\n\n====================\n\n".join(page_texts)[:42000], visited
+    deduped_pdfs = list({d["pdf_url"]: d for d in all_pdfs}.values())
+    return "\n\n====================\n\n".join(page_texts)[:42000], visited, deduped_pdfs
 
 
 # ---------------------------------------------------------------------------
@@ -1032,8 +1059,8 @@ def run_catalog_pipeline(
     force_tickers: Optional[List[str]] = None,
     dry_run: bool = False,
     refresh: bool = False,
-    batch_limit: int = 15,
-    max_pages: int = 16,
+    batch_limit: int = 10,
+    max_pages: int = 10,
 ):
     if not dry_run:
         ensure_schema(conn)
@@ -1053,32 +1080,31 @@ def run_catalog_pipeline(
                 """,
                 (force_tickers,),
             )
+        elif dry_run:
+            cur.execute(
+                """
+                SELECT e.ticker, e.company_name, e.sub_sector
+                FROM equities_universe e
+                LEFT JOIN company_product_sources s ON s.ticker = e.ticker
+                WHERE s.last_crawled_at IS NULL
+                ORDER BY e.market_cap_usd DESC NULLS LAST, e.ticker ASC
+                LIMIT %s;
+                """,
+                (batch_limit,),
+            )
         else:
-            if dry_run:
-                cur.execute(
-                    """
-                    SELECT e.ticker, e.company_name, e.sub_sector
-                    FROM equities_universe e
-                    LEFT JOIN company_product_sources s ON s.ticker = e.ticker
-                    WHERE s.last_crawled_at IS NULL
-                    ORDER BY e.market_cap_usd DESC NULLS LAST, e.ticker ASC
-                    LIMIT %s;
-                    """,
-                    (batch_limit,),
-                )
-            else:
-                cur.execute(
-                    """
-                    SELECT e.ticker, e.company_name, e.sub_sector
-                    FROM equities_universe e
-                    LEFT JOIN company_product_sources s ON s.ticker = e.ticker
-                    WHERE s.last_crawled_at IS NULL
-                      AND (s.next_retry_at IS NULL OR s.next_retry_at <= NOW())
-                    ORDER BY s.last_attempt_at ASC NULLS FIRST, e.market_cap_usd DESC NULLS LAST, e.ticker ASC
-                    LIMIT %s;
-                    """,
-                    (batch_limit,),
-                )
+            cur.execute(
+                """
+                SELECT e.ticker, e.company_name, e.sub_sector
+                FROM equities_universe e
+                LEFT JOIN company_product_sources s ON s.ticker = e.ticker
+                WHERE s.last_crawled_at IS NULL
+                  AND (s.next_retry_at IS NULL OR s.next_retry_at <= NOW())
+                ORDER BY s.last_attempt_at ASC NULLS FIRST, e.market_cap_usd DESC NULLS LAST, e.ticker ASC
+                LIMIT %s;
+                """,
+                (batch_limit,),
+            )
         targets = cur.fetchall()
 
     print(f"Crawling official product catalogs for {len(targets)} companies (dry_run={dry_run})...", flush=True)
@@ -1098,7 +1124,7 @@ def run_catalog_pipeline(
                 continue
 
             print(f"  Domain: {domain} | Allowed: {sorted(allowed_reg)} | Seeds: {hubs}", flush=True)
-            crawled_corpus, visited_urls = crawl_company_catalog(
+            crawled_corpus, visited_urls, pdf_docs = crawl_company_catalog(
                 hubs, allowed_reg, robots, max_pages=max_pages
             )
             if len(crawled_corpus) < 250:
@@ -1125,7 +1151,10 @@ def run_catalog_pipeline(
                 break
 
             raw_items = extracted_batch.items
-            print(f"  Step 1 extracted {len(raw_items)} raw catalog items (model={ext_model}).", flush=True)
+            print(
+                f"  Step 1 extracted {len(raw_items)} raw items, {len(pdf_docs)} PDFs (model={ext_model}).",
+                flush=True,
+            )
             if not raw_items:
                 stats["empty_extraction"] += 1
                 if not dry_run:
@@ -1186,7 +1215,6 @@ def run_catalog_pipeline(
                 raw_name = raw_it.raw_product_name.strip()
                 canon_label = cls_it.canonical_material.strip()
 
-                # Pre-resolution guards
                 if (
                     not cls_it.is_advanced_material
                     or not canon_label
@@ -1203,7 +1231,6 @@ def run_catalog_pipeline(
                     )
                     continue
 
-                # Provenance verification
                 quote_ok = bool(raw_it.source_quote and _norm_quote(raw_it.source_quote) in norm_corpus)
                 url_ok = raw_it.source_url.rstrip("/") in {u.rstrip("/") for u in visited_urls}
                 if not quote_ok:
@@ -1212,7 +1239,6 @@ def run_catalog_pipeline(
                     continue
                 confidence = "high" if (quote_ok and url_ok) else "low"
 
-                # Resolve against existing T2 registry ONLY (no free-text minting drift)
                 resolved = resolve_existing_t2(canon_label, alias_map)
                 if not resolved:
                     stats["queued_for_taxonomy_review"] += 1
@@ -1230,7 +1256,6 @@ def run_catalog_pipeline(
                     continue
 
                 mid, cname, db_tier = resolved
-                # Post-resolution guards (catches umbrella aliases in DB)
                 if db_tier != "T2" or VAGUE_UMBRELLA_PRODUCT_RE.match(cname):
                     stats["filtered_out"] += 1
                     print(f"    [FILTERED POST-RESOLVE] {raw_name} (resolved={cname}, tier={db_tier})", flush=True)
@@ -1255,7 +1280,6 @@ def run_catalog_pipeline(
                     confidence,
                 ))
 
-            # Deduplicate (ticker, mid, role, product_name) within batch
             deduped_links = list(
                 {(r[0], r[1], r[2], r[3]): r for r in link_rows}.values()
             )
@@ -1264,7 +1288,6 @@ def run_catalog_pipeline(
                 stats["dry_run_kept"] += len(deduped_links)
                 continue
 
-            # Atomic transaction scoped strictly to Product Catalog rows
             with conn.transaction():
                 with conn.cursor() as cur:
                     if deduped_links:
@@ -1295,6 +1318,18 @@ def run_catalog_pipeline(
                             deduped_links,
                         )
 
+                    if pdf_docs:
+                        primary_prod = deduped_links[0][3] if deduped_links else (company_name[:120] + " Catalog")
+                        for doc in pdf_docs[:25]:
+                            cur.execute(
+                                """
+                                INSERT INTO product_datasheets (ticker, product_name, doc_type, title, pdf_url)
+                                VALUES (%s, %s, %s, %s, %s)
+                                ON CONFLICT (ticker, product_name, pdf_url) DO NOTHING;
+                                """,
+                                (ticker, primary_prod, doc["doc_type"], doc["title"], doc["pdf_url"]),
+                            )
+
                     for prop_name, mgroup, tk, s_prod, s_quote in review_candidates:
                         cur.execute(
                             """
@@ -1314,6 +1349,7 @@ def run_catalog_pipeline(
                     _record_attempt(conn, ticker, "ok", None, retry_hours=720, mark_crawled=True)
 
             stats["saved_t2"] += len(deduped_links)
+            stats["saved_pdfs"] += len(pdf_docs)
 
         except Exception as exc:
             stats["company_errors"] += 1
@@ -1344,8 +1380,8 @@ if __name__ == "__main__":
         gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),
         groq_api_key=os.environ.get("GROQ_API_KEY", ""),
     )
-    batch_limit = int(os.environ.get("CATALOG_BATCH_LIMIT", "15"))
-    max_pages = int(os.environ.get("MAX_PAGES_PER_COMPANY", "16"))
+    batch_limit = int(os.environ.get("CATALOG_BATCH_LIMIT", "10"))
+    max_pages = int(os.environ.get("MAX_PAGES_PER_COMPANY", "10"))
 
     conn = connect_db(db_url)
     try:
