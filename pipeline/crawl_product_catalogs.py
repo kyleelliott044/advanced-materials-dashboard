@@ -659,7 +659,7 @@ def _seed_scope_prefixes(seed_urls: List[str]) -> List[Tuple[str, str]]:
         host = normalize_host(u)
         segs = [s for s in p.path.split("/") if s]
         non_loc = [s for s in segs if not EN_LOCALE_RE.match(unquote(s))]
-        prefix = "/" + "/".join(non_loc[:2]).lower() if non_loc else "/"
+        prefix = "/" + "/".join(non_loc[:3]).lower() if non_loc else "/"
         scopes.append((host, prefix))
     return scopes
 
@@ -1058,7 +1058,7 @@ class AIRouter:
             return
         self.gemini_client = genai.Client(
             api_key=self.gemini_api_key,
-            http_options=types.HttpOptions(api_version="v1beta", timeout=30000),
+            http_options=types.HttpOptions(api_version="v1beta", timeout=60000),
         )
         if not self.gemini_models:
             self.gemini_models = self._discover_gemini_models()
@@ -1145,7 +1145,7 @@ class AIRouter:
             print(f"    [AI] Calling Groq ({model_id})...", flush=True)
             try:
                 resp = requests.post(
-                    "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
+                    "https://api.groq.com/openai/v1/chat/completions",
                     headers={"Authorization": f"Bearer {self.groq_api_key}", "Content-Type": "application/json"},
                     json={
                         "model": model_id,
@@ -1299,7 +1299,7 @@ def run_catalog_pipeline(
             - Copy `source_url` from the exact `URL:` header above the product, and copy `source_quote` VERBATIM from the page text.
 
             CRAWLED PAGES:
-            {crawled_corpus}
+            {crawled_corpus[:14000]}
             """
             extracted_batch, ext_model = router.call_structured(extract_prompt, RawExtractionBatch)
             if not extracted_batch:
