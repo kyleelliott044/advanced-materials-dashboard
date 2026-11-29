@@ -1038,17 +1038,14 @@ class ClassifiedCatalogItem(BaseModel):
 class ClassifiedBatch(BaseModel):
     classified: List[ClassifiedCatalogItem] = Field(default_factory=list)
 
-
 @dataclass
 class AIRouter:
     database_url: str
     gemini_api_key: str
     groq_api_key: str
-    gemini_models: List[str] = field(
-        default_factory=lambda: ["gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"]
-    )
+    gemini_models: List[str] = field(default_factory=list)
     groq_models: List[str] = field(
-        default_factory=lambda: ["llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct"]
+        default_factory=lambda: ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
     )
     exhausted_gemini: Set[str] = field(default_factory=set)
     exhausted_groq: Set[str] = field(default_factory=set)
@@ -1056,14 +1053,59 @@ class AIRouter:
     groq_calls: int = 0
 
     def __post_init__(self):
-        self.gemini_client = (
-            genai.Client(
-                api_key=self.gemini_api_key,
-                http_options=types.HttpOptions(timeout=30000),
-            )
-            if self.gemini_api_key
-            else None
+        self.gemini_client = None
+        if not self.gemini_api_key:
+            return
+        self.gemini_client = genai.Client(
+            api_key=self.gemini_api_key,
+            http_options=types.HttpOptions(api_version="v1beta", timeout=30000),
         )
+        if not self.gemini_models:
+            self.gemini_models = self._discover_gemini_models()
+
+    def _discover_gemini_models(self) -> List[str]:
+        preferred_order = [
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+        ]
+        try:
+            available: List[str] = []
+            for m in self.gemini_client.models.list():
+                name = (getattr(m, "name", "") or "").removeprefix("models/")
+                methods = getattr(m, "supported_generation_methods", None) or getattr(m, "supported_actions", None) or []
+                if methods and "generateContent" not in methods:
+                    continue
+                if any(bad in name.lower() for bad in ("tts", "live", "image", "embedding", "transcribe", "aqa")):
+                    continue
+                if "gemini" in name.lower():
+                    available.append(name)
+
+            ranked = [p for p in preferred_order if p in available]
+            for a in available:
+                if a not in ranked and ("flash" in a or "hydrogen" in a or "argon" in a):
+                    ranked.append(a)
+            if ranked:
+                print(f"    [AI] Discovered live Gemini models: {ranked[:4]}", flush=True)
+                return ranked[:4]
+        except Exception as e:
+            print(f"    [AI] Could not list Gemini models ({e}); using defaults.", flush=True)
+        return ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+
+    @staticmethod
+    def _extract_json_object(raw_text: str) -> str:
+        text = raw_text.strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            return text[start : end + 1]
+        return text
 
     def call_structured(self, prompt: str, schema_cls):
         if self.gemini_client:
@@ -1084,11 +1126,11 @@ class AIRouter:
                     )
                     tok = getattr(getattr(resp, "usage_metadata", None), "total_token_count", 0) or 0
                     record_ai_usage(self.database_url, g_model, "Google Gemini", calls_delta=1, tokens_delta=tok)
-                    validated = schema_cls.model_validate_json(resp.text)
+                    validated = schema_cls.model_validate_json(self._extract_json_object(resp.text))
                     return validated, g_model
                 except Exception as e:
                     err = str(e)
-                    print(f"    [AI warning {g_model}] {err[:160]}", flush=True)
+                    print(f"    [AI warning {g_model}] {err[:180]}", flush=True)
                     if "429" in err or "RESOURCE_EXHAUSTED" in err or "404" in err or "NOT_FOUND" in err:
                         self.exhausted_gemini.add(g_model)
                     continue
@@ -1103,23 +1145,27 @@ class AIRouter:
             print(f"    [AI] Calling Groq ({model_id})...", flush=True)
             try:
                 resp = requests.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
+                    "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
                     headers={"Authorization": f"Bearer {self.groq_api_key}", "Content-Type": "application/json"},
                     json={
                         "model": model_id,
-                        "response_format": {"type": "json_object"},
                         "temperature": 0.1,
                         "messages": [
                             {
                                 "role": "system",
-                                "content": f"Output valid JSON strictly conforming to this JSON Schema:\n{schema_json}",
+                                "content": (
+                                    "Output ONLY a single valid JSON object matching this JSON Schema. "
+                                    "Do not include markdown fences or commentary:\n"
+                                    f"{schema_json}"
+                                ),
                             },
-                            {"role": "user", "content": f"Return JSON.\n{prompt[:16000]}"},
+                            {"role": "user", "content": prompt[:18000]},
                         ],
                     },
-                    timeout=(10, 30),
+                    timeout=(10, 35),
                 )
                 if resp.status_code in (429, 404):
+                    print(f"    [groq {resp.status_code} {model_id}] {resp.text[:140]}", flush=True)
                     self.exhausted_groq.add(model_id)
                     continue
                 resp.raise_for_status()
@@ -1127,10 +1173,11 @@ class AIRouter:
                 self.groq_calls += 1
                 tok = data.get("usage", {}).get("total_tokens", 0) or 0
                 record_ai_usage(self.database_url, model_id, "Groq", calls_delta=1, tokens_delta=tok)
-                validated = schema_cls.model_validate_json(data["choices"][0]["message"]["content"])
+                raw_content = data["choices"][0]["message"]["content"]
+                validated = schema_cls.model_validate_json(self._extract_json_object(raw_content))
                 return validated, model_id
             except Exception as e:
-                print(f"    [groq warning {model_id}] {str(e)[:160]}", flush=True)
+                print(f"    [groq warning {model_id}] {str(e)[:180]}", flush=True)
                 continue
         return None, None
 
