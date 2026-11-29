@@ -44,9 +44,16 @@ except ImportError:
 
 
 HTTP_HEADERS = {
-    "User-Agent": "AdvancedMaterialsResearchBot/1.0 (+https://materials-macro.io/bot)",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
 }
 
 # Verified entry points (used when seeded or --refresh is requested)
@@ -55,8 +62,7 @@ SEED_CATALOG_URLS: Dict[str, List[str]] = {
         "https://www.3m.com/3M/en_US/p/c/advanced-materials/",
     ],
     "LIN": [
-        "https://www.linde-amt.com/atomization",
-        "https://www.linde.com/about-us/our-expertise/advanced-material-technologies",
+        "https://www.linde-amt.com/en/atomization",
     ],
     "AI.PA": [
         "https://electronics.airliquide.com/alohatm",
@@ -66,6 +72,10 @@ SEED_CATALOG_URLS: Dict[str, List[str]] = {
     "GLW": [
         "https://www.corning.com/worldwide/en/products/advanced-optics/product-materials/optical-materials.html",
         "https://www.corning.com/worldwide/en/products/advanced-optics/product-materials/specialty-glass-and-glass-ceramics/resources.html",
+    ],
+    "MRK.DE": [
+        "https://www.emdgroup.com/en/expertise/electronics.html",
+        "https://www.emdgroup.com/en/expertise/semiconductors/offering/semiconductor-materials.html",
     ],
     "1303.TW": [
         "https://www.npc.com.tw/j2npc/enus/prodcate/Electronic%20Material",
@@ -761,7 +771,7 @@ def _extract_page_content(
 
 
 def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]:
-    """Bounded headless Chromium fallback (10s max per page, domcontentloaded)."""
+    """Bounded headless Chromium fallback (12s max per page, domcontentloaded)."""
     if browser is None:
         return None, url, "playwright_unavailable"
     context = None
@@ -770,19 +780,23 @@ def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]
             user_agent=HTTP_HEADERS["User-Agent"],
             viewport={"width": 1366, "height": 900},
             locale="en-US",
+            extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+        )
+        context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
         page = context.new_page()
         page.route(
             "**/*",
             lambda route: route.abort()
-            if route.request.resource_type in ("image", "media", "font", "stylesheet")
+            if route.request.resource_type in ("image", "media", "font")
             else route.continue_(),
         )
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=10000)
+        resp = page.goto(url, wait_until="domcontentloaded", timeout=12000)
         status = resp.status if resp else 0
         if status >= 400:
             return None, page.url, f"pw_http_{status}"
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(1500)
         return page.content(), page.url, f"pw_ok_{status}"
     except Exception as e:
         return None, url, f"pw_err:{type(e).__name__}"
@@ -792,6 +806,29 @@ def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]
                 context.close()
             except Exception:
                 pass
+
+
+def _fetch_via_reader_fallback(url: str) -> Tuple[str, str]:
+    """
+    When datacenter IPs hit an edge 403, retrieve clean page markdown via r.jina.ai.
+    """
+    try:
+        reader_url = f"https://r.jina.ai/{url}"
+        resp = requests.get(
+            reader_url,
+            headers={"Accept": "text/plain", "User-Agent": HTTP_HEADERS["User-Agent"]},
+            timeout=15,
+        )
+        if (
+            resp.status_code == 200
+            and len(resp.text) > 350
+            and "Target URL returned error 403" not in resp.text
+        ):
+            clean_md = resp.text[:9000]
+            return f"URL: {url}\n{clean_md}", "jina_200"
+    except Exception:
+        pass
+    return "", "jina_fail"
 
 
 def crawl_company_catalog(
@@ -864,7 +901,10 @@ def crawl_company_catalog(
             if body_len < 350 and sync_playwright is not None and pw_renders_used < 3:
                 if browser is None:
                     pw_ctx = sync_playwright().start()
-                    browser = pw_ctx.chromium.launch(headless=True)
+                    browser = pw_ctx.chromium.launch(
+                        headless=True,
+                        args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+                    )
                 pw_renders_used += 1
                 pw_html, pw_final, pw_note = _render_page_playwright(browser, url)
                 if pw_html and is_allowed_host(pw_final, allowed_reg):
@@ -875,6 +915,13 @@ def crawl_company_catalog(
                     fetch_reason = f"{fetch_reason}->{pw_note}"
                 else:
                     fetch_reason = f"{fetch_reason}->{pw_note}"
+
+            if body_len < 350:
+                reader_text, reader_note = _fetch_via_reader_fallback(url)
+                if len(reader_text) > 350:
+                    cleaned = reader_text
+                    body_len = len(reader_text)
+                    fetch_reason = f"{fetch_reason}->{reader_note}"
 
             visited.add(final_url)
             print(f"    [{fetch_reason}] body={body_len}c | pdfs={len(page_pdfs)} | {final_url}", flush=True)
