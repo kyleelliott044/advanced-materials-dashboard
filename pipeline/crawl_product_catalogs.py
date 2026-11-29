@@ -711,6 +711,33 @@ def _extract_page_content(
 
     full_text = f"URL: {page_url}\nTITLE: {title}{nav_block}\n{body_text}"
     return full_text[:9000], list(dict.fromkeys(child_links)), len(body_text)
+    
+    # Capture TDS & SDS PDF Links
+    
+    PDF_LINK_RE = re.compile(r"\.pdf(?:$|\?)", re.IGNORECASE)
+    SDS_HINT_RE = re.compile(r"\b(sds|msds|psds|safety\s+data\s+sheet)\b", re.IGNORECASE)
+    TDS_HINT_RE = re.compile(r"\b(tds|technical\s+data\s+sheet|spec(?:ification)?\s+sheet|datasheet|product\s+data)\b", re.IGNORECASE)
+
+    def extract_pdf_links_from_soup(soup: BeautifulSoup, page_url: str, allowed_reg: Set[str]) -> List[Dict[str, str]]:
+        docs: List[Dict[str, str]] = []
+        seen: Set[str] = set()
+        for a in soup.find_all("a", href=True):
+            href = urljoin(page_url, a["href"]).split("#")[0]
+            if not PDF_LINK_RE.search(href) or href in seen:
+                continue
+            if not is_allowed_host(href, allowed_reg):
+                continue
+            seen.add(href)
+            anchor = re.sub(r"\s+", " ", a.get_text(" ", strip=True)) or href.rsplit("/", 1)[-1]
+            combined = f"{anchor} {unquote(href)}"
+            if SDS_HINT_RE.search(combined):
+                doc_type = "SDS"
+            elif TDS_HINT_RE.search(combined):
+                doc_type = "TDS"
+            else:
+                doc_type = "Brochure"
+            docs.append({"doc_type": doc_type, "title": anchor[:180], "pdf_url": href})
+        return docs
 
 
 def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]:
