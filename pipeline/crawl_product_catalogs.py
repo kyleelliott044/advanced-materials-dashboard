@@ -13,11 +13,14 @@ from urllib.robotparser import RobotFileParser
 
 import psycopg
 import requests
+import urllib3
 import yfinance as yf
 from bs4 import BeautifulSoup
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 try:
     import tldextract
@@ -56,6 +59,8 @@ HTTP_HEADERS = {
     "Sec-Fetch-Site": "none",
 }
 
+SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "")
+
 # Verified entry points (used when seeded or --refresh is requested)
 SEED_CATALOG_URLS: Dict[str, List[str]] = {
     "MMM": [
@@ -82,19 +87,16 @@ SEED_CATALOG_URLS: Dict[str, List[str]] = {
     ],
 }
 
-# Specific product/material path keywords
 PRODUCT_URL_INCLUDE_RE = re.compile(
     r"(^|/)(products?|prodcate|product-materials|materials?|chemicals?|polymers?|semiconductor|metals?|alloys?|ceramics?|coatings?|specialty|advanced|catalog|offer-brands|our-brands|gases|optical|optics|atomization|p/c)(/|$|-|_|\.|%20)",
     re.IGNORECASE,
 )
 
-# Terminal path segments that indicate non-product corporate pages
 TERMINAL_EXCLUDE_SEGMENT_RE = re.compile(
     r"^(investors?|ir|news|newsroom|press|press-releases?|media|careers?|jobs?|sustainability|esg|contact|contact-us|legal|privacy|cookie|cookies|login|cart|support|faq|events?|blog|stories|insights|whitepapers?|webinars?)$",
     re.IGNORECASE,
 )
 
-# Non-English locale codes (supports en_US, de-DE, ja_JP, zh_tw, etc.)
 NON_EN_LOCALE_RE = re.compile(
     r"^(de|fr|ja|jp|zh|cn|es|pt|ko|kr|it|ru|ar|nl|sv|pl|tr)(?:[-_][a-z]{2,4})?$",
     re.IGNORECASE,
@@ -104,7 +106,6 @@ EN_LOCALE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Reject generic segment umbrellas that are not specific physical materials
 _UMBRELLA_ADJ = (
     r"(?:advanced|specialty|functional|performance|electronic|engineered|"
     r"industrial|chemical|semiconductor|high[- ]purity|composite|critical|metallic)"
@@ -115,7 +116,6 @@ VAGUE_UMBRELLA_PRODUCT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Exact head-noun check for obvious non-material T3 hardware
 ASSEMBLED_T3_HEAD_NOUN_RE = re.compile(
     r"\b(liquid\s+crystal\s+displays?|lcd\s+panels?|display\s+panels?|battery\s+packs?|battery\s+modules?|connectors?|o-rings?|machinery|equipment)\s*$",
     re.IGNORECASE,
@@ -174,11 +174,6 @@ def is_allowed_host(url: str, allowed_reg_domains: Set[str]) -> bool:
 
 
 def inspect_locale_and_canonical_path(url: str) -> Tuple[bool, str]:
-    """
-    Returns (is_english_or_neutral, canonical_dedup_url).
-    Rejects non-English locale segments (de_DE, ja-JP, zh_tw, /fr/) and strips
-    region/English locale prefixes (/worldwide/en/, /3M/en_US/, /au/en/) for deduplication.
-    """
     parsed = urlparse(url)
     segs = [s for s in parsed.path.split("/") if s]
     kept_segs: List[str] = []
@@ -658,7 +653,6 @@ def discover_product_hubs(
 
 
 def _seed_scope_prefixes(seed_urls: List[str]) -> List[Tuple[str, str]]:
-    """Returns (host, path_prefix) pairs so child expansion stays inside the catalog subtree."""
     scopes: List[Tuple[str, str]] = []
     for u in seed_urls:
         p = urlparse(u)
@@ -713,10 +707,6 @@ def _extract_page_content(
     allowed_reg: Set[str],
     scopes: List[Tuple[str, str]],
 ) -> Tuple[str, List[str], List[Dict[str, str]], int]:
-    """
-    Extracts structured body text, scoped child links, and TDS/SDS PDF links.
-    Returns (formatted_text, scoped_child_urls, pdf_docs, main_body_char_count).
-    """
     soup = BeautifulSoup(html, "html.parser")
     pdf_docs = _extract_pdf_links_from_soup(soup, page_url, allowed_reg)
     child_links: List[str] = []
@@ -780,6 +770,7 @@ def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]
             user_agent=HTTP_HEADERS["User-Agent"],
             viewport={"width": 1366, "height": 900},
             locale="en-US",
+            ignore_https_errors=True,
             extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
         )
         context.add_init_script(
@@ -809,9 +800,7 @@ def _render_page_playwright(browser, url: str) -> Tuple[Optional[str], str, str]
 
 
 def _fetch_via_reader_fallback(url: str) -> Tuple[str, str]:
-    """
-    When datacenter IPs hit an edge 403, retrieve clean page markdown via r.jina.ai.
-    """
+    """Retrieve clean page markdown via r.jina.ai when edge WAFs block direct datacenter IPs."""
     try:
         reader_url = f"https://r.jina.ai/{url}"
         resp = requests.get(
@@ -837,17 +826,57 @@ def _fetch_via_reader_fallback(url: str) -> Tuple[str, str]:
     return "", "jina_fail"
 
 
+def _fetch_via_search_snippets(url: str) -> Tuple[str, str]:
+    """
+    Final fallback when both direct requests and r.jina.ai hit a 403:
+    pulls indexed titles + snippets for the target path from Serper or DuckDuckGo.
+    """
+    parsed = urlparse(url)
+    host = normalize_host(url)
+    path_tokens = " ".join([unquote(s) for s in parsed.path.split("/") if s and len(s) > 2][-3:])
+    query = f"site:{host} {path_tokens}".strip()
+    lines: List[str] = []
+
+    if SERPER_API_KEY:
+        try:
+            resp = requests.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
+                json={"q": query, "num": 10},
+                timeout=12,
+            )
+            if resp.status_code == 200:
+                for item in resp.json().get("organic", []):
+                    t = item.get("title", "")
+                    s = item.get("snippet", "")
+                    if t or s:
+                        lines.append(f"## {t}\n{s}")
+        except Exception:
+            pass
+
+    if len(lines) < 3 and DDGS is not None:
+        try:
+            with DDGS() as ddgs:
+                for res in ddgs.text(query, max_results=10):
+                    t = res.get("title", "")
+                    s = res.get("body", "")
+                    if t or s:
+                        lines.append(f"## {t}\n{s}")
+        except Exception:
+            pass
+
+    if lines:
+        body = "\n".join(dict.fromkeys(lines))[:7000]
+        return f"URL: {url}\n[SEARCH INDEX SNIPPETS]\n{body}", "search_200"
+    return "", "search_fail"
+
+
 def crawl_company_catalog(
     seed_urls: List[str],
     allowed_reg: Set[str],
     robots: RobotsCache,
     max_pages: int = 10,
 ) -> Tuple[str, Set[str], List[Dict[str, str]]]:
-    """
-    Crawls up to `max_pages` within seed scopes with a hard 60-second per-company cap
-    and max 3 Playwright renders so one slow site never stalls the batch.
-    Returns (combined_corpus, visited_final_urls, collected_pdf_docs).
-    """
     scopes = _seed_scope_prefixes(seed_urls)
     visited: Set[str] = set()
     seen_canon: Set[str] = set()
@@ -892,6 +921,19 @@ def crawl_company_catalog(
                     fetch_reason = "http_200"
                 else:
                     fetch_reason = f"http_{resp.status_code}"
+            except requests.exceptions.SSLError:
+                try:
+                    resp = requests.get(
+                        url, headers=HTTP_HEADERS, timeout=8, allow_redirects=True, verify=False
+                    )
+                    final_url = resp.url
+                    if resp.status_code == 200 and "text/html" in resp.headers.get("Content-Type", ""):
+                        html = resp.text
+                        fetch_reason = "http_200_noverify"
+                    else:
+                        fetch_reason = f"http_{resp.status_code}_noverify"
+                except Exception as e2:
+                    fetch_reason = f"http_ssl_err:{type(e2).__name__}"
             except Exception as e:
                 fetch_reason = f"http_err:{type(e).__name__}"
 
@@ -928,6 +970,14 @@ def crawl_company_catalog(
                     cleaned = reader_text
                     body_len = len(reader_text)
                     fetch_reason = f"{fetch_reason}->{reader_note}"
+                else:
+                    snip_text, snip_note = _fetch_via_search_snippets(url)
+                    if len(snip_text) > 250:
+                        cleaned = snip_text
+                        body_len = len(snip_text)
+                        fetch_reason = f"{fetch_reason}->{reader_note}->{snip_note}"
+                    else:
+                        fetch_reason = f"{fetch_reason}->{reader_note}->{snip_note}"
 
             visited.add(final_url)
             print(f"    [{fetch_reason}] body={body_len}c | pdfs={len(page_pdfs)} | {final_url}", flush=True)
