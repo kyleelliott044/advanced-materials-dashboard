@@ -79,8 +79,8 @@ SEED_CATALOG_URLS: Dict[str, List[str]] = {
         "https://www.corning.com/worldwide/en/products/advanced-optics/product-materials/specialty-glass-and-glass-ceramics/resources.html",
     ],
     "MRK.DE": [
-        "https://www.emdgroup.com/en/expertise/electronics.html",
-        "https://www.emdgroup.com/en/expertise/semiconductors/offering/semiconductor-materials.html",
+        "https://www.merckgroup.com/en/expertise/electronics.html",
+        "https://www.merckgroup.com/en/expertise/semiconductors/offering/semiconductor-materials.html",
     ],
     "1303.TW": [
         "https://www.npc.com.tw/j2npc/enus/prodcate/Electronic%20Material",
@@ -964,9 +964,9 @@ def crawl_company_catalog(
                 else:
                     fetch_reason = f"{fetch_reason}->{pw_note}"
 
-            if body_len < 350:
+            if body_len < 900:
                 reader_text, reader_note = _fetch_via_reader_fallback(url)
-                if len(reader_text) > 350:
+                if len(reader_text) > 900:
                     cleaned = reader_text
                     body_len = len(reader_text)
                     fetch_reason = f"{fetch_reason}->{reader_note}"
