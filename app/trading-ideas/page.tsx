@@ -95,7 +95,9 @@ async function OptionsSignalsTable() {
                     className={`inline-flex rounded-md px-2 py-0.5 font-mono text-[11px] font-medium ${
                       row.direction === "Bullish"
                         ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                        : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                        : row.direction === "Bearish"
+                        ? "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                        : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
                     }`}
                   >
                     {row.signal_type}
