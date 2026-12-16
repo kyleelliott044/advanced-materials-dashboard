@@ -1862,14 +1862,21 @@ if (soldOrCaptive.length > 0) {
                   ? "bg-sky-500 text-white"
                   : "bg-slate-800/80 text-slate-300 hover:bg-slate-800"
               }`}
-            >
-              <span>Materials Atlas</span>
+         <span>Materials Atlas</span>
               <span className="px-1.5 py-0.2 rounded bg-slate-900/60 text-[10px] font-mono">
                 {atlasRawMaterials.length +
                   atlasAdvancedMaterials.length +
                   atlasEndMarkets.length}
               </span>
             </button>
+
+            <Link
+              href="/trading-ideas"
+              className="px-3 py-1.5 rounded-lg text-xs font-medium text-sky-400 border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 transition"
+            >
+              Trading Ideas
+            </Link>
+
             <button
               onClick={toggleTheme}
               className="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800/80 text-slate-300 hover:bg-slate-800 border border-slate-700/80 transition"
