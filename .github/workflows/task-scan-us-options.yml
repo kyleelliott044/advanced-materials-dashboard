@@ -1,4 +1,4 @@
-name: Task: Scan US Advanced Materials Options
+name: "Task: Scan US Advanced Materials Options"
 
 on:
   workflow_dispatch:
