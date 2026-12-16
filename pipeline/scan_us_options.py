@@ -14,7 +14,6 @@ def clean_us_ticker(raw_ticker: str) -> Optional[str]:
     t = raw_ticker.strip().upper()
     if ":" in t:
         t = t.split(":")[-1].strip()
-    # Exclude foreign exchange suffixes (.PA, .DE, .TW, .T, .L, .TO)
     if "." in t or not t.isalpha():
         return None
     return t
@@ -106,6 +105,10 @@ def analyze_ticker_options(
     total_put_oi = 0
     atm_iv_front: Optional[float] = None
     expected_move_pct: Optional[float] = None
+    front_atm_call = None
+    front_atm_put = None
+    front_exp = valid_expiries[0]
+
     sweep_candidates: List[dict] = []
     oi_candidates: List[dict] = []
 
@@ -120,17 +123,20 @@ def analyze_ticker_options(
         total_put_oi += int(puts["openInterest"].fillna(0).sum())
 
         if idx == 0 and not calls.empty and not puts.empty:
-            atm_call = calls.iloc[(calls["strike"] - spot).abs().argsort()[:1]].iloc[0]
-            atm_put = puts.iloc[(puts["strike"] - spot).abs().argsort()[:1]].iloc[0]
-            c_iv = float(atm_call.get("impliedVolatility") or 0) * 100.0
-            p_iv = float(atm_put.get("impliedVolatility") or 0) * 100.0
+            front_atm_call = calls.iloc[(calls["strike"] - spot).abs().argsort()[:1]].iloc[0]
+            front_atm_put = puts.iloc[(puts["strike"] - spot).abs().argsort()[:1]].iloc[0]
+            c_iv = float(front_atm_call.get("impliedVolatility") or 0) * 100.0
+            p_iv = float(front_atm_put.get("impliedVolatility") or 0) * 100.0
             if c_iv > 0 and p_iv > 0:
                 atm_iv_front = round((c_iv + p_iv) / 2.0, 2)
-            c_mid = (float(atm_call.get("bid") or 0) + float(atm_call.get("ask") or 0)) / 2.0 or float(
-                atm_call.get("lastPrice") or 0
+            elif max(c_iv, p_iv) > 0:
+                atm_iv_front = round(max(c_iv, p_iv), 2)
+
+            c_mid = (float(front_atm_call.get("bid") or 0) + float(front_atm_call.get("ask") or 0)) / 2.0 or float(
+                front_atm_call.get("lastPrice") or 0
             )
-            p_mid = (float(atm_put.get("bid") or 0) + float(atm_put.get("ask") or 0)) / 2.0 or float(
-                atm_put.get("lastPrice") or 0
+            p_mid = (float(front_atm_put.get("bid") or 0) + float(front_atm_put.get("ask") or 0)) / 2.0 or float(
+                front_atm_put.get("lastPrice") or 0
             )
             if spot > 0 and (c_mid + p_mid) > 0:
                 expected_move_pct = round(((c_mid + p_mid) / spot) * 100.0, 2)
@@ -147,7 +153,7 @@ def analyze_ticker_options(
                 continue
 
             # Tier 1: Live / Post-Close Unusual Vol/OI Sweep
-            active = near_money[(near_money["vol"] >= 40) & (near_money["oi"] >= 10)].copy()
+            active = near_money[(near_money["vol"] >= 25) & (near_money["oi"] >= 5)].copy()
             if not active.empty:
                 active["vol_oi"] = active["vol"] / active["oi"]
                 sweeps = active[active["vol_oi"] >= 1.5].sort_values("vol_oi", ascending=False).head(2)
@@ -184,8 +190,8 @@ def analyze_ticker_options(
                         }
                     )
 
-            # Tier 2: Open Interest Concentration (works 24/7 even when overnight volume = 0)
-            oi_walls = near_money[near_money["oi"] >= 50].sort_values("oi", ascending=False).head(1)
+            # Tier 2: Open Interest Concentration (works when volume = 0 overnight)
+            oi_walls = near_money[near_money["oi"] >= 25].sort_values("oi", ascending=False).head(1)
             for _, row in oi_walls.iterrows():
                 strike = float(row["strike"])
                 oi_val = int(row["oi"])
@@ -221,7 +227,69 @@ def analyze_ticker_options(
                     }
                 )
 
-    chosen = sweep_candidates if sweep_candidates else oi_candidates
+    # Tier 3: Front-Month IV vs HV20 Volatility Dislocation (works even when both vol=0 and oi=0 in Yahoo cache)
+    vol_candidates: List[dict] = []
+    if atm_iv_front and atm_iv_front > 0 and hv20 > 0 and front_atm_call is not None:
+        iv_spread = atm_iv_front - hv20
+        exp_str, exp_dt, dte = front_exp
+        if iv_spread <= -3.0:
+            # Implied volatility is cheaper than 20-day realized movement -> Long straddle / directional debit spread
+            strike = float(front_atm_call["strike"])
+            vol_candidates.append(
+                {
+                    "ticker": ticker,
+                    "company_name": company_name,
+                    "spot_price": round(spot, 4),
+                    "signal_type": "Cheap IV vs HV20 Breakout",
+                    "direction": "Bullish",
+                    "target_contract": str(front_atm_call["contractSymbol"]),
+                    "expiry_date": exp_dt,
+                    "dte": dte,
+                    "strike": strike,
+                    "option_side": "CALL",
+                    "volume": int(front_atm_call.get("volume") or 0),
+                    "open_interest": int(front_atm_call.get("openInterest") or 0),
+                    "vol_oi_ratio": 0.0,
+                    "atm_iv_pct": atm_iv_front,
+                    "hv20_pct": round(hv20, 2),
+                    "expected_move_pct": expected_move_pct,
+                    "rationale": (
+                        f"[{sub_sector}] Front-month ATM IV ({atm_iv_front:.1f}%) trades {abs(iv_spread):.1f} pts BELOW "
+                        f"20-day realized vol ({hv20:.1f}%) on ${strike:g} ({exp_str}, {dte} DTE)—underpriced swing convexity. "
+                        f"Materials: {key_materials[:80]}."
+                    ),
+                }
+            )
+        elif iv_spread >= 6.0:
+            # Implied volatility is rich vs realized movement -> Credit spread / overwrite setup
+            strike = float(front_atm_put["strike"]) if front_atm_put is not None else float(front_atm_call["strike"])
+            vol_candidates.append(
+                {
+                    "ticker": ticker,
+                    "company_name": company_name,
+                    "spot_price": round(spot, 4),
+                    "signal_type": "Elevated IV Premium",
+                    "direction": "Neutral / Vol",
+                    "target_contract": str(front_atm_put["contractSymbol"]) if front_atm_put is not None else str(front_atm_call["contractSymbol"]),
+                    "expiry_date": exp_dt,
+                    "dte": dte,
+                    "strike": strike,
+                    "option_side": "PUT",
+                    "volume": int(front_atm_put.get("volume") or 0) if front_atm_put is not None else 0,
+                    "open_interest": int(front_atm_put.get("openInterest") or 0) if front_atm_put is not None else 0,
+                    "vol_oi_ratio": 0.0,
+                    "atm_iv_pct": atm_iv_front,
+                    "hv20_pct": round(hv20, 2),
+                    "expected_move_pct": expected_move_pct,
+                    "rationale": (
+                        f"[{sub_sector}] Front-month ATM IV ({atm_iv_front:.1f}%) carries a +{iv_spread:.1f} pt premium over "
+                        f"HV20 ({hv20:.1f}%) into {exp_str} ({dte} DTE)—favorable for defined-risk credit spreads. "
+                        f"Materials: {key_materials[:80]}."
+                    ),
+                }
+            )
+
+    chosen = sweep_candidates or oi_candidates or vol_candidates
     pcr = (
         round(total_put_vol / total_call_vol, 2)
         if total_call_vol > 0
@@ -230,7 +298,7 @@ def analyze_ticker_options(
     for c in chosen:
         c["put_call_vol_ratio"] = pcr
 
-    chosen.sort(key=lambda x: (x["vol_oi_ratio"], x["open_interest"]), reverse=True)
+    chosen.sort(key=lambda x: (x["vol_oi_ratio"], x["open_interest"], abs((x["atm_iv_pct"] or 0) - (x["hv20_pct"] or 0))), reverse=True)
     return chosen[:2]
 
 
@@ -244,6 +312,8 @@ def run_scanner():
         "options_empty": 0,
         "no_near_expiry": 0,
         "chains_fetched": 0,
+        "total_vol_seen": 0,
+        "total_oi_seen": 0,
     }
     try:
         us_materials_rows = get_us_advanced_materials_universe(conn)
@@ -258,12 +328,15 @@ def run_scanner():
             try:
                 sigs = analyze_ticker_options(ticker, name, sub_sector, key_materials, session, stats)
                 all_signals.extend(sigs)
+                for s in sigs:
+                    stats["total_vol_seen"] += s["volume"]
+                    stats["total_oi_seen"] += s["open_interest"]
                 if sigs:
                     print(
                         f"[SIGNAL] {ticker}: {sigs[0]['signal_type']} | "
-                        f"OI={sigs[0]['open_interest']:,} Vol={sigs[0]['volume']:,}"
+                        f"OI={sigs[0]['open_interest']:,} Vol={sigs[0]['volume']:,} IV={sigs[0]['atm_iv_pct']}%"
                     )
-                time.sleep(0.4)
+                time.sleep(0.35)
             except Exception as e:
                 print(f"[WARN] {ticker}: {e}")
 
