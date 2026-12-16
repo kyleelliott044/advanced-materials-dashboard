@@ -33,37 +33,41 @@ async function OptionsSignalsTable() {
   const rows = (await sql`
     SELECT *
     FROM us_options_signals
-    ORDER BY vol_oi_ratio DESC, volume DESC
-    LIMIT 60;
-  `) as OptionSignal[];
+    ORDER BY vol_oi_ratio DESC, open_interest DESC
+    LIMIT 80;
+  `.catch(() => [])) as OptionSignal[];
 
   const bullishCount = rows.filter((r) => r.direction === "Bullish").length;
   const bearishCount = rows.filter((r) => r.direction === "Bearish").length;
+  const latestScan = rows[0]?.scanned_at
+    ? new Date(rows[0].scanned_at).toISOString().replace("T", " ").slice(0, 16) + " UTC"
+    : "Not yet scanned";
 
   return (
     <>
       <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+          <h1 className="text-xl font-bold tracking-tight text-slate-100 font-mono">
             Trading Ideas — US Advanced Materials Options Signals
           </h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Short-term US-listed advanced materials setups filtered by unusual Volume/OI spikes (≤45 DTE), IV vs. 20-day realized volatility, and Put/Call skew.
+          <p className="mt-1 text-xs text-slate-400">
+            Short-term US-listed advanced materials setups (&le;60 DTE) ranked by Vol/OI sweeps &amp; open interest concentration. Last scan:{" "}
+            <span className="font-mono text-slate-300">{latestScan}</span>
           </p>
         </div>
-        <div className="flex gap-3 text-xs font-medium">
-          <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-emerald-700">
-            Bullish Sweeps: {bullishCount}
+        <div className="flex gap-3 text-xs font-mono">
+          <span className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-emerald-300">
+            Bullish Setups: {bullishCount}
           </span>
-          <span className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1.5 text-rose-700">
-            Bearish Sweeps: {bearishCount}
+          <span className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-rose-300">
+            Bearish Setups: {bearishCount}
           </span>
         </div>
       </div>
 
-      <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
-        <table className="min-w-full divide-y divide-slate-200 text-sm">
-          <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+      <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#0d1320]">
+        <table className="min-w-full divide-y divide-slate-800 text-xs">
+          <thead className="bg-[#0b101b] text-left font-mono text-[11px] uppercase tracking-wider text-slate-400">
             <tr>
               <th className="px-4 py-3">US Ticker</th>
               <th className="px-4 py-3">Signal</th>
@@ -72,60 +76,61 @@ async function OptionsSignalsTable() {
               <th className="px-4 py-3 text-right">ATM IV vs HV20</th>
               <th className="px-4 py-3 text-right">Impl. Move</th>
               <th className="px-4 py-3 text-right">P/C Ratio</th>
-              <th className="px-4 py-3">Setup Rationale</th>
+              <th className="px-4 py-3">Material Exposure &amp; Setup</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-100">
+          <tbody className="divide-y divide-slate-800/70">
             {rows.map((row) => (
-              <tr key={row.id} className="hover:bg-slate-50/80">
-                <td className="px-4 py-3 font-semibold text-slate-900">
-                  <Link href={`/stocks/${row.ticker}`} className="text-blue-600 hover:underline">
+              <tr key={row.id} className="hover:bg-slate-800/40 transition-colors">
+                <td className="px-4 py-3 font-mono font-semibold text-slate-100">
+                  <Link href="/" className="text-sky-400 hover:underline">
                     {row.ticker}
                   </Link>
-                  <div className="text-xs font-normal text-slate-500">
+                  <div className="text-[11px] font-normal text-slate-400">
                     ${Number(row.spot_price).toFixed(2)}
                   </div>
                 </td>
                 <td className="px-4 py-3">
                   <span
-                    className={`inline-flex rounded-md px-2 py-0.5 text-xs font-medium ${
+                    className={`inline-flex rounded-md px-2 py-0.5 font-mono text-[11px] font-medium ${
                       row.direction === "Bullish"
-                        ? "bg-emerald-50 text-emerald-700"
-                        : "bg-rose-50 text-rose-700"
+                        ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                        : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
                     }`}
                   >
                     {row.signal_type}
                   </span>
                 </td>
-                <td className="px-4 py-3 font-mono text-xs text-slate-700">
+                <td className="px-4 py-3 font-mono text-slate-200">
                   ${Number(row.strike).toFixed(2)} {row.option_side}
-                  <div className="text-[11px] text-slate-400">
+                  <div className="text-[11px] text-slate-500">
                     {new Date(row.expiry_date).toISOString().slice(0, 10)} ({row.dte}d)
                   </div>
                 </td>
-                <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                  {Number(row.vol_oi_ratio).toFixed(1)}x
-                  <div className="text-[11px] font-normal text-slate-500">
+                <td className="px-4 py-3 text-right font-mono font-semibold text-slate-100">
+                  {Number(row.vol_oi_ratio) > 0 ? `${Number(row.vol_oi_ratio).toFixed(2)}x` : "OI Wall"}
+                  <div className="text-[11px] font-normal text-slate-400">
                     {row.volume.toLocaleString()} / {row.open_interest.toLocaleString()}
                   </div>
                 </td>
-                <td className="px-4 py-3 text-right text-xs">
+                <td className="px-4 py-3 text-right font-mono text-slate-200">
                   {row.atm_iv_pct ? `${row.atm_iv_pct}%` : "—"} /{" "}
-                  <span className="text-slate-500">{row.hv20_pct ? `${row.hv20_pct}%` : "—"}</span>
+                  <span className="text-slate-400">{row.hv20_pct ? `${row.hv20_pct}%` : "—"}</span>
                 </td>
-                <td className="px-4 py-3 text-right text-xs font-medium text-slate-700">
+                <td className="px-4 py-3 text-right font-mono text-slate-200">
                   {row.expected_move_pct ? `±${row.expected_move_pct}%` : "—"}
                 </td>
-                <td className="px-4 py-3 text-right text-xs text-slate-600">
+                <td className="px-4 py-3 text-right font-mono text-slate-300">
                   {row.put_call_vol_ratio ?? "—"}
                 </td>
-                <td className="px-4 py-3 max-w-md text-xs text-slate-600">{row.rationale}</td>
+                <td className="px-4 py-3 max-w-md text-slate-300 leading-relaxed">{row.rationale}</td>
               </tr>
             ))}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
-                  No US options signals populated yet. Run <code>pipeline/scan_us_options.py</code> to refresh.
+                <td colSpan={8} className="px-4 py-10 text-center font-mono text-slate-400">
+                  No US advanced materials options signals populated yet. Run{" "}
+                  <code className="text-sky-400">python pipeline/scan_us_options.py</code> to refresh.
                 </td>
               </tr>
             )}
@@ -138,16 +143,40 @@ async function OptionsSignalsTable() {
 
 export default function TradingIdeasPage() {
   return (
-    <main className="mx-auto max-w-7xl px-6 py-8">
-      <Suspense
-        fallback={
-          <div className="rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-500">
-            Loading live US advanced materials options signals...
+    <div className="min-h-screen bg-[#090d16] text-slate-100">
+      <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-[#0b101b]/95 backdrop-blur">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-6">
+          <div className="flex items-center gap-4">
+            <Link
+              href="/"
+              className="text-sm font-bold tracking-tight text-slate-100 hover:text-sky-400 transition"
+            >
+              Advanced Materials Intelligence
+            </Link>
+            <Link
+              href="/"
+              className="rounded-lg bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 transition"
+            >
+              &larr; Back to Dashboard
+            </Link>
           </div>
-        }
-      >
-        <OptionsSignalsTable />
-      </Suspense>
-    </main>
+          <span className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-400">
+            Trading Ideas
+          </span>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl px-6 py-8">
+        <Suspense
+          fallback={
+            <div className="text-xs font-mono text-slate-400">
+              Loading US advanced materials options signals...
+            </div>
+          }
+        >
+          <OptionsSignalsTable />
+        </Suspense>
+      </main>
+    </div>
   );
 }
