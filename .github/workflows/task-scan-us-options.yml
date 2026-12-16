@@ -18,7 +18,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install psycopg[binary] yfinance numpy pandas
+          pip install psycopg[binary] yfinance curl_cffi numpy pandas
 
       - name: Run US Advanced Materials Options Scanner
         env:
