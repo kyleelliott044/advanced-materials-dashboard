@@ -1,9 +1,7 @@
+import { Suspense } from "react";
 import Link from "next/link";
-import { Pool } from "pg";
-
-export const dynamic = "force-dynamic";
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+import { connection } from "next/server";
+import { neon } from "@neondatabase/serverless";
 
 interface OptionSignal {
   id: number;
@@ -28,33 +26,36 @@ interface OptionSignal {
   scanned_at: string;
 }
 
-export default async function TradingIdeasPage() {
-  const { rows } = await pool.query<OptionSignal>(`
+async function OptionsSignalsTable() {
+  await connection();
+  const sql = neon(process.env.DATABASE_URL!);
+
+  const rows = (await sql`
     SELECT *
     FROM us_options_signals
     ORDER BY vol_oi_ratio DESC, volume DESC
     LIMIT 60;
-  `);
+  `) as OptionSignal[];
 
   const bullishCount = rows.filter((r) => r.direction === "Bullish").length;
   const bearishCount = rows.filter((r) => r.direction === "Bearish").length;
 
   return (
-    <main className="mx-auto max-w-7xl px-6 py-8">
+    <>
       <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Trading Ideas — US Options Flow & Volatility Signals
+            Trading Ideas — US Advanced Materials Options Signals
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Short-term US equity setups filtered by unusual Volume/OI spikes (≤45 DTE), IV vs. 20-day realized volatility, and Put/Call skew.
+            Short-term US-listed advanced materials setups filtered by unusual Volume/OI spikes (≤45 DTE), IV vs. 20-day realized volatility, and Put/Call skew.
           </p>
         </div>
         <div className="flex gap-3 text-xs font-medium">
-          <span className="rounded-full bg-emerald-50 px-3 py-1.5 text-emerald-700 border border-emerald-200">
+          <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-emerald-700">
             Bullish Sweeps: {bullishCount}
           </span>
-          <span className="rounded-full bg-rose-50 px-3 py-1.5 text-rose-700 border border-rose-200">
+          <span className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1.5 text-rose-700">
             Bearish Sweeps: {bearishCount}
           </span>
         </div>
@@ -118,19 +119,35 @@ export default async function TradingIdeasPage() {
                 <td className="px-4 py-3 text-right text-xs text-slate-600">
                   {row.put_call_vol_ratio ?? "—"}
                 </td>
-                <td className="px-4 py-3 text-xs text-slate-600 max-w-md">{row.rationale}</td>
+                <td className="px-4 py-3 max-w-md text-xs text-slate-600">{row.rationale}</td>
               </tr>
             ))}
             {rows.length === 0 && (
               <tr>
                 <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
-                  No US options signals populated yet. Run <code>python pipeline/scan_us_options.py</code> to refresh.
+                  No US options signals populated yet. Run <code>pipeline/scan_us_options.py</code> to refresh.
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
+    </>
+  );
+}
+
+export default function TradingIdeasPage() {
+  return (
+    <main className="mx-auto max-w-7xl px-6 py-8">
+      <Suspense
+        fallback={
+          <div className="rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-500">
+            Loading live US advanced materials options signals...
+          </div>
+        }
+      >
+        <OptionsSignalsTable />
+      </Suspense>
     </main>
   );
 }
