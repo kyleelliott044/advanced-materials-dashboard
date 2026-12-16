@@ -39,6 +39,7 @@ async function OptionsSignalsTable() {
 
   const bullishCount = rows.filter((r) => r.direction === "Bullish").length;
   const bearishCount = rows.filter((r) => r.direction === "Bearish").length;
+  const volCount = rows.filter((r) => r.direction === "Neutral / Vol").length;
   const latestScan = rows[0]?.scanned_at
     ? new Date(rows[0].scanned_at).toISOString().replace("T", " ").slice(0, 16) + " UTC"
     : "Not yet scanned";
@@ -55,12 +56,15 @@ async function OptionsSignalsTable() {
             <span className="font-mono text-slate-300">{latestScan}</span>
           </p>
         </div>
-        <div className="flex gap-3 text-xs font-mono">
+       <div className="flex gap-3 text-xs font-mono">
           <span className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-emerald-300">
-            Bullish Setups: {bullishCount}
+            Bullish: {bullishCount}
           </span>
           <span className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-rose-300">
-            Bearish Setups: {bearishCount}
+            Bearish: {bearishCount}
+          </span>
+          <span className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-amber-300">
+            Vol / Neutral: {volCount}
           </span>
         </div>
       </div>
