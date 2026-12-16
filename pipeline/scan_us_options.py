@@ -10,16 +10,11 @@ import yfinance as yf
 
 
 def is_us_ticker(ticker: str) -> bool:
-    """Strictly allow US-listed tickers (no foreign exchange dot suffixes like .PA, .DE, .TW, .T)."""
     t = ticker.strip().upper()
     return "." not in t and t.isalpha()
 
 
 def get_us_advanced_materials_universe(conn) -> List[tuple]:
-    """
-    Pulls ONLY US-listed companies from your tracked advanced materials universe,
-    along with their primary sub-sector and top linked T2 materials.
-    """
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -67,7 +62,7 @@ def analyze_ticker_options(
     for exp_str in expiries:
         exp_dt = datetime.strptime(exp_str, "%Y-%m-%d").date()
         dte = (exp_dt - today).days
-        if 1 <= dte <= 45:
+        if 1 <= dte <= 60:
             valid_expiries.append((exp_str, exp_dt, dte))
 
     if not valid_expiries:
@@ -75,9 +70,12 @@ def analyze_ticker_options(
 
     total_call_vol = 0
     total_put_vol = 0
+    total_call_oi = 0
+    total_put_oi = 0
     atm_iv_front: Optional[float] = None
     expected_move_pct: Optional[float] = None
-    candidates: List[dict] = []
+    sweep_candidates: List[dict] = []
+    oi_candidates: List[dict] = []
 
     for idx, (exp_str, exp_dt, dte) in enumerate(valid_expiries[:3]):
         chain = tk.option_chain(exp_str)
@@ -86,6 +84,8 @@ def analyze_ticker_options(
 
         total_call_vol += int(calls["volume"].fillna(0).sum())
         total_put_vol += int(puts["volume"].fillna(0).sum())
+        total_call_oi += int(calls["openInterest"].fillna(0).sum())
+        total_put_oi += int(puts["openInterest"].fillna(0).sum())
 
         if idx == 0 and not calls.empty and not puts.empty:
             atm_call = calls.iloc[(calls["strike"] - spot).abs().argsort()[:1]].iloc[0]
@@ -108,46 +108,79 @@ def analyze_ticker_options(
                 continue
             df["vol"] = df["volume"].fillna(0).astype(int)
             df["oi"] = df["openInterest"].fillna(0).astype(int)
-            # Threshold tuned for mid/large-cap advanced materials liquidity
-            liq = df[
-                (df["vol"] >= 100)
-                & (df["oi"] >= 15)
-                & (df["strike"] >= spot * 0.80)
-                & (df["strike"] <= spot * 1.20)
+            near_money = df[
+                (df["strike"] >= spot * 0.80) & (df["strike"] <= spot * 1.20)
             ].copy()
-            if liq.empty:
+            if near_money.empty:
                 continue
-            liq["vol_oi"] = liq["vol"] / liq["oi"]
-            unusual = liq[liq["vol_oi"] >= 2.0].sort_values("vol_oi", ascending=False).head(2)
 
-            for _, row in unusual.iterrows():
-                vol_oi = round(float(row["vol_oi"]), 2)
+            # Tier 1: Live/Post-Close Unusual Vol/OI Sweep
+            active = near_money[(near_money["vol"] >= 50) & (near_money["oi"] >= 10)].copy()
+            if not active.empty:
+                active["vol_oi"] = active["vol"] / active["oi"]
+                sweeps = active[active["vol_oi"] >= 1.5].sort_values("vol_oi", ascending=False).head(2)
+                for _, row in sweeps.iterrows():
+                    vol_oi = round(float(row["vol_oi"]), 2)
+                    strike = float(row["strike"])
+                    iv_pct = round(float(row.get("impliedVolatility") or 0) * 100.0, 2)
+                    sig_type = "Unusual Call Sweep" if side == "CALL" else "Unusual Put Sweep"
+                    direction = "Bullish" if side == "CALL" else "Bearish"
+                    rationale = (
+                        f"[{sub_sector}] {int(row['vol']):,} vol vs {int(row['oi']):,} OI ({vol_oi}x) on "
+                        f"${strike:g} {side} ({exp_str}, {dte} DTE); IV {iv_pct:.1f}% vs HV20 {hv20:.1f}%. "
+                        f"Materials: {key_materials[:85]}."
+                    )
+                    sweep_candidates.append(
+                        {
+                            "ticker": ticker,
+                            "company_name": company_name,
+                            "spot_price": round(spot, 4),
+                            "signal_type": sig_type,
+                            "direction": direction,
+                            "target_contract": str(row["contractSymbol"]),
+                            "expiry_date": exp_dt,
+                            "dte": dte,
+                            "strike": strike,
+                            "option_side": side,
+                            "volume": int(row["vol"]),
+                            "open_interest": int(row["oi"]),
+                            "vol_oi_ratio": vol_oi,
+                            "atm_iv_pct": atm_iv_front,
+                            "hv20_pct": round(hv20, 2),
+                            "expected_move_pct": expected_move_pct,
+                            "rationale": rationale,
+                        }
+                    )
+
+            # Tier 2: High Open Interest Wall / Overnight Positioning (works 24/7 even when vol=0)
+            oi_walls = near_money[near_money["oi"] >= 150].sort_values("oi", ascending=False).head(1)
+            for _, row in oi_walls.iterrows():
                 strike = float(row["strike"])
-                c_sym = str(row["contractSymbol"])
+                oi_val = int(row["oi"])
+                vol_val = int(row["vol"])
+                vol_oi = round(vol_val / oi_val, 2) if oi_val > 0 else 0.0
                 iv_pct = round(float(row.get("impliedVolatility") or 0) * 100.0, 2)
-
-                sig_type = "Unusual Call Sweep" if side == "CALL" else "Unusual Put Sweep"
+                sig_type = "Call OI Concentration" if side == "CALL" else "Put OI Support/Hedge"
                 direction = "Bullish" if side == "CALL" else "Bearish"
                 rationale = (
-                    f"[{sub_sector}] {int(row['vol']):,} vol vs {int(row['oi']):,} OI ({vol_oi}x) on "
-                    f"${strike:g} {side} ({exp_str}, {dte} DTE); IV {iv_pct:.1f}% vs HV20 {hv20:.1f}%. "
-                    f"Exposure: {key_materials[:90]}."
+                    f"[{sub_sector}] {oi_val:,} open interest concentration at ${strike:g} {side} "
+                    f"({exp_str}, {dte} DTE); IV {iv_pct:.1f}% vs HV20 {hv20:.1f}%. "
+                    f"Materials: {key_materials[:85]}."
                 )
-
-                candidates.append(
+                oi_candidates.append(
                     {
                         "ticker": ticker,
                         "company_name": company_name,
                         "spot_price": round(spot, 4),
                         "signal_type": sig_type,
                         "direction": direction,
-                        "target_contract": c_sym,
+                        "target_contract": str(row["contractSymbol"]),
                         "expiry_date": exp_dt,
                         "dte": dte,
                         "strike": strike,
                         "option_side": side,
-                        "volume": int(row["vol"]),
-                        "open_interest": int(row["oi"]),
+                        "volume": vol_val,
+                        "open_interest": oi_val,
                         "vol_oi_ratio": vol_oi,
                         "atm_iv_pct": atm_iv_front,
                         "hv20_pct": round(hv20, 2),
@@ -156,12 +189,17 @@ def analyze_ticker_options(
                     }
                 )
 
-    pcr = round(total_put_vol / total_call_vol, 2) if total_call_vol > 0 else None
-    for c in candidates:
+    chosen = sweep_candidates if sweep_candidates else oi_candidates
+    pcr = (
+        round(total_put_vol / total_call_vol, 2)
+        if total_call_vol > 0
+        else (round(total_put_oi / total_call_oi, 2) if total_call_oi > 0 else None)
+    )
+    for c in chosen:
         c["put_call_vol_ratio"] = pcr
 
-    candidates.sort(key=lambda x: x["vol_oi_ratio"], reverse=True)
-    return candidates[:2]
+    chosen.sort(key=lambda x: (x["vol_oi_ratio"], x["open_interest"]), reverse=True)
+    return chosen[:2]
 
 
 def run_scanner():
@@ -179,7 +217,10 @@ def run_scanner():
                 sigs = analyze_ticker_options(ticker, name, sub_sector, key_materials)
                 all_signals.extend(sigs)
                 if sigs:
-                    print(f"[SIGNAL] {ticker}: {len(sigs)} setup(s) | top Vol/OI={sigs[0]['vol_oi_ratio']}x")
+                    print(
+                        f"[SIGNAL] {ticker}: {sigs[0]['signal_type']} | "
+                        f"OI={sigs[0]['open_interest']:,} Vol={sigs[0]['volume']:,}"
+                    )
                 time.sleep(0.35)
             except Exception as e:
                 print(f"[WARN] {ticker}: {e}")
