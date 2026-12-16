@@ -6,12 +6,18 @@ from typing import List, Optional
 
 import numpy as np
 import psycopg
+import requests
 import yfinance as yf
 
 
-def is_us_ticker(ticker: str) -> bool:
-    t = ticker.strip().upper()
-    return "." not in t and t.isalpha()
+def clean_us_ticker(raw_ticker: str) -> Optional[str]:
+    t = raw_ticker.strip().upper()
+    if ":" in t:
+        t = t.split(":")[-1].strip()
+    # Exclude foreign exchange suffixes (.PA, .DE, .TW, .T, .L, .TO)
+    if "." in t or not t.isalpha():
+        return None
+    return t
 
 
 def get_us_advanced_materials_universe(conn) -> List[tuple]:
@@ -41,22 +47,46 @@ def get_us_advanced_materials_universe(conn) -> List[tuple]:
         return cur.fetchall()
 
 
+def build_yf_session():
+    try:
+        from curl_cffi import requests as cffi_requests
+        return cffi_requests.Session(impersonate="chrome")
+    except Exception:
+        s = requests.Session()
+        s.headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                )
+            }
+        )
+        return s
+
+
 def analyze_ticker_options(
     ticker: str,
     company_name: str,
     sub_sector: str,
     key_materials: str,
+    session,
+    stats: dict,
 ) -> List[dict]:
-    tk = yf.Ticker(ticker)
+    tk = yf.Ticker(ticker, session=session)
     hist = tk.history(period="2mo", interval="1d")
-    if hist.empty or len(hist) < 21:
+    if hist.empty or len(hist) < 15:
+        stats["history_empty"] += 1
         return []
 
     spot = float(hist["Close"].iloc[-1])
     log_rets = np.log(hist["Close"] / hist["Close"].shift(1)).dropna()
-    hv20 = float(log_rets.tail(20).std() * math.sqrt(252) * 100.0)
+    hv20 = float(log_rets.tail(20).std() * math.sqrt(252) * 100.0) if len(log_rets) >= 5 else 0.0
 
     expiries = tk.options or ()
+    if not expiries:
+        stats["options_empty"] += 1
+        return []
+
     today = date.today()
     valid_expiries = []
     for exp_str in expiries:
@@ -66,8 +96,10 @@ def analyze_ticker_options(
             valid_expiries.append((exp_str, exp_dt, dte))
 
     if not valid_expiries:
+        stats["no_near_expiry"] += 1
         return []
 
+    stats["chains_fetched"] += 1
     total_call_vol = 0
     total_put_vol = 0
     total_call_oi = 0
@@ -114,8 +146,8 @@ def analyze_ticker_options(
             if near_money.empty:
                 continue
 
-            # Tier 1: Live/Post-Close Unusual Vol/OI Sweep
-            active = near_money[(near_money["vol"] >= 50) & (near_money["oi"] >= 10)].copy()
+            # Tier 1: Live / Post-Close Unusual Vol/OI Sweep
+            active = near_money[(near_money["vol"] >= 40) & (near_money["oi"] >= 10)].copy()
             if not active.empty:
                 active["vol_oi"] = active["vol"] / active["oi"]
                 sweeps = active[active["vol_oi"] >= 1.5].sort_values("vol_oi", ascending=False).head(2)
@@ -152,8 +184,8 @@ def analyze_ticker_options(
                         }
                     )
 
-            # Tier 2: High Open Interest Wall / Overnight Positioning (works 24/7 even when vol=0)
-            oi_walls = near_money[near_money["oi"] >= 150].sort_values("oi", ascending=False).head(1)
+            # Tier 2: Open Interest Concentration (works 24/7 even when overnight volume = 0)
+            oi_walls = near_money[near_money["oi"] >= 50].sort_values("oi", ascending=False).head(1)
             for _, row in oi_walls.iterrows():
                 strike = float(row["strike"])
                 oi_val = int(row["oi"])
@@ -205,25 +237,37 @@ def analyze_ticker_options(
 def run_scanner():
     db_url = os.environ["DATABASE_URL"]
     conn = psycopg.connect(db_url, autocommit=True)
+    session = build_yf_session()
+    stats = {
+        "skipped_ticker": 0,
+        "history_empty": 0,
+        "options_empty": 0,
+        "no_near_expiry": 0,
+        "chains_fetched": 0,
+    }
     try:
         us_materials_rows = get_us_advanced_materials_universe(conn)
         print(f"Scanning options chains for {len(us_materials_rows)} US advanced materials equities...")
 
         all_signals: List[dict] = []
-        for ticker, name, sub_sector, key_materials in us_materials_rows:
-            if not is_us_ticker(ticker):
+        for raw_ticker, name, sub_sector, key_materials in us_materials_rows:
+            ticker = clean_us_ticker(raw_ticker)
+            if not ticker:
+                stats["skipped_ticker"] += 1
                 continue
             try:
-                sigs = analyze_ticker_options(ticker, name, sub_sector, key_materials)
+                sigs = analyze_ticker_options(ticker, name, sub_sector, key_materials, session, stats)
                 all_signals.extend(sigs)
                 if sigs:
                     print(
                         f"[SIGNAL] {ticker}: {sigs[0]['signal_type']} | "
                         f"OI={sigs[0]['open_interest']:,} Vol={sigs[0]['volume']:,}"
                     )
-                time.sleep(0.35)
+                time.sleep(0.4)
             except Exception as e:
                 print(f"[WARN] {ticker}: {e}")
+
+        print(f"Scan diagnostics: {stats}")
 
         with conn.transaction():
             with conn.cursor() as cur:
