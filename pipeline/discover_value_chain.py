@@ -285,8 +285,20 @@ def _search_ddg(query: str, n: int) -> list[dict]:
         for h in hits
     ]
 
+def _search_keenable(query: str, n: int) -> list[dict]:
+    from keenable import Keenable  # reads KEENABLE_API_KEY from env if set
+    kc = Keenable()
+    return [
+        {
+            "title": getattr(r, "title", "") or "",
+            "url": getattr(r, "url", "") or "",
+            "snippet": getattr(r, "snippet", "") or "",
+        }
+        for r in list(kc.search(query))[:n]
+    ]
 
 def _web_search(queries: list[str], max_per_query: int = 6) -> list[dict]:
+    backends = [("keenable", _search_keenable)]
     backends = []
     if TAVILY_API_KEY:
         backends.append(("tavily", _search_tavily))
