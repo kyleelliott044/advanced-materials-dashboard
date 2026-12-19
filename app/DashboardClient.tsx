@@ -685,6 +685,15 @@ export default function DashboardClient({
     return () =>
       window.removeEventListener("terminal:select-ticker", handleSelectTicker);
   }, []);
+  
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tickerParam = params.get("ticker");
+    if (tickerParam) {
+      setHighlightedProductName(null);
+      setSelectedTicker(tickerParam.toUpperCase());
+    }
+  }, []);
 
   // Snap to the top of the page when switching top-level tabs or Atlas sub-tabs
   useEffect(() => {
