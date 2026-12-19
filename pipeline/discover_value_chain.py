@@ -21,13 +21,15 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "")
 BRAVE_API_KEY = os.environ.get("BRAVE_API_KEY", "")
+# KEENABLE_API_KEY is read by the keenable SDK itself; it works keyless without it.
 
 BATCH_LIMIT = int(os.environ.get("BATCH_LIMIT", "15"))
 RETRY_DAYS = int(os.environ.get("RETRY_DAYS", "30"))
 TARGET_TICKER = (os.environ.get("TARGET_TICKER") or "").strip().upper()
 
 SEARCH_TIMEOUT = 20
-SNIPPET_CHAR_BUDGET = 12000  # whole results are dropped, never cut mid-entry
+SNIPPET_CHARS = 800          # per-result snippet cap
+SNIPPET_CHAR_BUDGET = 16000  # whole results are dropped, never cut mid-entry
 
 
 def _env_list(name: str, default: list[str]) -> list[str]:
@@ -176,6 +178,8 @@ def fetch_targets(conn) -> list[tuple[str, str, str]]:
             )
             return cur.fetchall()
 
+        # "Done" means a web-grounded SUPPLIER row exists. Competitor-only tickers
+        # stay eligible, throttled by web_discovery_attempts (RETRY_DAYS).
         cur.execute(
             """
             SELECT e.ticker, e.company_name, COALESCE(e.sub_sector, 'Advanced Materials')
@@ -185,6 +189,7 @@ def fetch_targets(conn) -> list[tuple[str, str, str]]:
                 FROM equity_supply_chain sc
                 WHERE sc.ticker = e.ticker
                   AND sc.source_tier = 'web_grounded'
+                  AND sc.direction = 'upstream_supplier'
             )
             AND NOT EXISTS (
                 SELECT 1
@@ -243,8 +248,24 @@ def fetch_company_materials(conn, ticker: str) -> tuple[list[str], list[str]]:
 
 
 # ---------------------------------------------------------------------------
-# Web search layer (Tavily -> Brave -> DuckDuckGo, per query)
+# Web search layer (Keenable -> Tavily -> Brave -> DuckDuckGo, per query)
 # ---------------------------------------------------------------------------
+def _search_keenable(query: str, n: int) -> list[dict]:
+    try:
+        from keenable import Keenable  # reads KEENABLE_API_KEY from env if set
+    except ImportError as e:
+        raise RuntimeError("keenable is not installed: pip install keenable") from e
+    kc = Keenable()
+    return [
+        {
+            "title": getattr(r, "title", "") or "",
+            "url": getattr(r, "url", "") or "",
+            "snippet": getattr(r, "snippet", "") or "",
+        }
+        for r in list(kc.search(query))[:n]
+    ]
+
+
 def _search_tavily(query: str, n: int) -> list[dict]:
     r = requests.post(
         "https://api.tavily.com/search",
@@ -276,8 +297,8 @@ def _search_brave(query: str, n: int) -> list[dict]:
 def _search_ddg(query: str, n: int) -> list[dict]:
     try:
         from ddgs import DDGS
-    except ImportError:
-        from duckduckgo_search import DDGS
+    except ImportError as e:
+        raise RuntimeError("ddgs is not installed: pip install ddgs") from e
     with DDGS() as d:
         hits = d.text(query, max_results=n) or []
     return [
@@ -285,29 +306,18 @@ def _search_ddg(query: str, n: int) -> list[dict]:
         for h in hits
     ]
 
-def _search_keenable(query: str, n: int) -> list[dict]:
-    from keenable import Keenable  # reads KEENABLE_API_KEY from env if set
-    kc = Keenable()
-    return [
-        {
-            "title": getattr(r, "title", "") or "",
-            "url": getattr(r, "url", "") or "",
-            "snippet": getattr(r, "snippet", "") or "",
-        }
-        for r in list(kc.search(query))[:n]
-    ]
 
 def _web_search(queries: list[str], max_per_query: int = 6) -> list[dict]:
     backends = [("keenable", _search_keenable)]
-    backends = []
     if TAVILY_API_KEY:
         backends.append(("tavily", _search_tavily))
     if BRAVE_API_KEY:
         backends.append(("brave", _search_brave))
     backends.append(("ddg", _search_ddg))
 
-    results, seen_urls = [], set()
+    per_query: list[list[dict]] = []
     for q in queries:
+        hits_for_q: list[dict] = []
         for name, fn in backends:
             try:
                 hits = fn(q, max_per_query)
@@ -315,13 +325,26 @@ def _web_search(queries: list[str], max_per_query: int = 6) -> list[dict]:
                 print(f"Search backend {name} failed on {q!r}: {e}", flush=True)
                 continue
             if not hits:
+                print(f"Search backend {name}: 0 results for {q!r}", flush=True)
                 continue
-            for h in hits:
-                url = (h.get("url") or "").strip()
-                if url and url not in seen_urls:
-                    seen_urls.add(url)
-                    results.append({**h, "url": url})
+            print(f"Search backend {name}: {len(hits)} results for {q!r}", flush=True)
+            hits_for_q = hits
             break  # first backend that returns hits wins for this query
+        per_query.append(hits_for_q)
+
+    # Round-robin across queries so the snippet budget cannot be consumed by the
+    # first query alone (competitor results must not crowd out supplier results).
+    results, seen_urls = [], set()
+    depth = max((len(h) for h in per_query), default=0)
+    for rank in range(depth):
+        for hits in per_query:
+            if rank >= len(hits):
+                continue
+            h = hits[rank]
+            url = (h.get("url") or "").strip()
+            if url and url not in seen_urls:
+                seen_urls.add(url)
+                results.append({**h, "url": url})
     return results
 
 
@@ -334,7 +357,7 @@ def _format_snippets(
         entry = (
             f"[{len(included) + 1}] {r.get('title', '')}\n"
             f"URL: {r['url']}\n"
-            f"{(r.get('snippet') or '')[:600]}"
+            f"{(r.get('snippet') or '')[:SNIPPET_CHARS]}"
         )
         cost = len(entry) + 2
         if parts and used + cost > char_budget:
@@ -429,16 +452,15 @@ def discover_suppliers_and_competitors(
     could not run (no search results, or every LLM provider failed). Callers must
     treat None as "retry later", not as "no relationships exist".
     """
-    t2_focus = ", ".join(sold_t2[:4]) if sold_t2 else sub_sector
-    input_focus = ", ".join(consumed_inputs[:3]) if consumed_inputs else "raw materials"
+    # One short query per product / input: long keyword lists match nothing.
+    queries = [f"{company_name} competitors {p}" for p in sold_t2[:2]] or [
+        f"{company_name} competitors {sub_sector}"
+    ]
+    queries += [f"{company_name} {i} supplier" for i in consumed_inputs[:3]] or [
+        f"{company_name} raw material suppliers"
+    ]
 
-    results = _web_search(
-        [
-            f"{company_name} competitors {t2_focus}",
-            f"{company_name} suppliers raw material {input_focus}",
-        ],
-        max_per_query=6,
-    )
+    results = _web_search(queries, max_per_query=4)
     if not results:
         print(f"[{ticker}] No search results; skipping LLM extraction.", flush=True)
         return None
@@ -456,23 +478,37 @@ def discover_suppliers_and_competitors(
 
     Only include companies supported by the search snippets below, and copy exact URLs from them.
     Do NOT invent companies or URLs. If the snippets do not support any relationship, return an empty list.
+    Direction matters. An 'upstream_supplier' must be a company that SELLS materials TO {company_name}.
+    Do not list customers of {company_name}, or companies that {company_name} supplies.
+    A 'competitor' must sell products that directly overlap {company_name}'s products.
+    If a snippet is ambiguous about direction, omit the company.
 
     SEARCH SNIPPETS:
     {search_context}
     """
 
     def _sanitize(links: list[DiscoveredLink]) -> list[DiscoveredLink]:
-        out = []
+        out, rejected = [], []
         for l in links:
             nk = _norm_name(l.counterparty_name)
             if not nk or nk == self_nk:
+                rejected.append((l.counterparty_name, "self/empty"))
                 continue
             # Name must appear in the retrieved text, otherwise it is likely hallucinated.
             if len(nk) >= 3 and nk not in ctx_norm:
+                rejected.append((l.counterparty_name, "name not in snippets"))
                 continue
             if l.source_url and l.source_url.strip() not in allowed_urls:
                 l.source_url = None
             out.append(l)
+        by_dir: dict[str, int] = {}
+        for l in links:
+            by_dir[l.direction] = by_dir.get(l.direction, 0) + 1
+        print(
+            f"[{ticker}] snippets={len(included)} extracted={len(links)} {by_dir} "
+            f"kept={len(out)} rejected={rejected}",
+            flush=True,
+        )
         return out
 
     res = _call_groq_structured(prompt)
