@@ -15,7 +15,16 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 BATCH_LIMIT = int(os.environ.get("BATCH_LIMIT", "15"))
 TARGET_TICKER = (os.environ.get("TARGET_TICKER") or "").strip().upper()
 
-GEMINI_MODEL = "gemini-3.8-flash"
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_MODELS = [
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+]
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -147,6 +156,52 @@ def fetch_company_materials(conn, ticker: str) -> tuple[list[str], list[str]]:
         return sold_t2, consumed
 
 
+import requests
+
+
+def _call_groq_structured(prompt: str) -> Optional[DiscoveryResult]:
+    if not GROQ_API_KEY:
+        return None
+    schema_json = json.dumps(DiscoveryResult.model_json_schema())
+
+    for model_id in GROQ_MODELS:
+        try:
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model_id,
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.0,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Return ONLY valid JSON matching this schema "
+                                "(each item in `links` must be an object):\n"
+                                f"{schema_json}"
+                            ),
+                        },
+                        {"role": "user", "content": prompt[:16000]},
+                    ],
+                },
+                timeout=45,
+            )
+            if resp.status_code == 429:
+                print(f"Groq 429 on {model_id} — trying next model.", flush=True)
+                continue
+            resp.raise_for_status()
+            raw = resp.json()["choices"][0]["message"]["content"]
+            return DiscoveryResult.model_validate(json.loads(raw))
+        except Exception as e:
+            print(f"Groq error on {model_id}: {e}", flush=True)
+            continue
+    return None
+
+
 def discover_suppliers_and_competitors(
     company_name: str,
     ticker: str,
@@ -154,63 +209,52 @@ def discover_suppliers_and_competitors(
     sold_t2: list[str],
     consumed_inputs: list[str],
 ) -> list[DiscoveredLink]:
-    # Pass 1: Grounded web research
-    research_prompt = f"""
-    Research the specific supply chain and direct competitors for {company_name} ({ticker})
-    in the "{sub_sector}" space, STRICTLY within these advanced materials product lines:
+    t2_focus = ", ".join(sold_t2[:4]) if sold_t2 else sub_sector
+    input_focus = ", ".join(consumed_inputs[:3]) if consumed_inputs else "raw materials"
+
+    search_context = _web_search_snippets(
+        [
+            f'"{company_name}" competitors {t2_focus}',
+            f'"{company_name}" suppliers OR "raw material" {input_focus}',
+        ],
+        max_per_query=6,
+    )
+
+    prompt = f"""
+    Extract verified direct competitors ('competitor') and upstream suppliers ('upstream_supplier')
+    for {company_name} ({ticker}) in "{sub_sector}".
     - Products sold (T2): {', '.join(sold_t2) if sold_t2 else sub_sector}
     - Key raw inputs consumed: {', '.join(consumed_inputs) if consumed_inputs else 'Specialty feedstocks'}
 
-    Find:
-    1. 3 to 6 named DIRECT COMPETITORS (specify which exact product line they compete in).
-    2. 2 to 5 named UPSTREAM SUPPLIERS or key feedstock producers supplying the inputs above
-       (only include if verified in annual/integrated reports, press releases, or industry supply-chain reporting).
+    Only include companies supported by the search snippets below, and copy exact URLs from them.
+    Do NOT invent companies or URLs.
 
-    Do NOT guess or invent relationships. Cite the specific evidence for every company named.
+    SEARCH SNIPPETS:
+    {search_context or 'None'}
     """
 
-    grounded_resp = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=research_prompt,
-        config=types.GenerateContentConfig(
-            tools=[types.Tool(google_search=types.GoogleSearch())],
-            temperature=0.1,
-        ),
-    )
+    groq_res = _call_groq_structured(prompt)
+    if groq_res is not None:
+        return groq_res.links
 
-    urls = []
-    cand = grounded_resp.candidates[0] if grounded_resp.candidates else None
-    meta = getattr(cand, "grounding_metadata", None)
-    if meta and getattr(meta, "grounding_chunks", None):
-        for chunk in meta.grounding_chunks:
-            web = getattr(chunk, "web", None)
-            if web and getattr(web, "uri", None):
-                urls.append(f"{getattr(web, 'title', '')}: {web.uri}")
+    if client:
+        for model_name in GEMINI_MODELS:
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=DiscoveryResult,
+                        temperature=0.0,
+                    ),
+                )
+                return DiscoveryResult.model_validate(json.loads(resp.text)).links
+            except Exception as e:
+                print(f"Gemini fallback error on {model_name}: {e}", flush=True)
+                continue
 
-    # Pass 2: Structure into strict JSON using only grounded text + verified URLs
-    structure_prompt = f"""
-    Convert the verified research below into JSON.
-    - Only include companies explicitly supported by the research text.
-    - Set direction to 'competitor' or 'upstream_supplier'.
-    - Attach the closest matching URL from VERIFIED SOURCES (copy the exact URL, or use null).
-
-    RESEARCH:
-    {grounded_resp.text}
-
-    VERIFIED SOURCES:
-    {chr(10).join(urls[:15]) if urls else 'None'}
-    """
-
-    structured_resp = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=structure_prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=DiscoveryResult,
-            temperature=0.0,
-        ),
-    )
-    return DiscoveryResult.model_validate(json.loads(structured_resp.text)).links
+    return []
 
 
 def save_links(
