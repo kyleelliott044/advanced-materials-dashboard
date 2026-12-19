@@ -40,4 +40,6 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           BATCH_LIMIT: ${{ github.event.inputs.batch_limit || '15' }}
           TARGET_TICKER: ${{ github.event.inputs.target_ticker || '' }}
-        run: python pipeline/discover_value_chain.py
+        run:  |
+          python pipeline/discover_value_chain.py
+          DEBUG_SNIPPETS: "1"
