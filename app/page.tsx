@@ -141,8 +141,9 @@ async function DashboardDataLoader() {
       ORDER BY generated_date DESC
       LIMIT 1
     `,
-    sql`
+ sql`
       SELECT
+        id,
         ticker,
         direction,
         counterparty_name,
@@ -152,9 +153,16 @@ async function DashboardDataLoader() {
         exposure_pct,
         source_filing_type,
         source_filing_date::text AS source_filing_date,
-        source_quote
+        source_quote,
+        COALESCE(source_tier, 'sec_filing') AS source_tier,
+        source_url,
+        matched_ticker
       FROM equity_supply_chain
-      ORDER BY is_named_entity DESC, is_sole_source DESC, exposure_pct DESC NULLS LAST
+      ORDER BY
+        CASE WHEN COALESCE(source_tier, 'sec_filing') = 'sec_filing' THEN 0 ELSE 1 END ASC,
+        is_named_entity DESC,
+        is_sole_source DESC,
+        exposure_pct DESC NULLS LAST
     `,
     sql`
       SELECT
@@ -279,18 +287,22 @@ async function DashboardDataLoader() {
       row.market_cap_usd != null ? Number(row.market_cap_usd) : null,
   }));
 
-  const supplyChain: SupplyChainRow[] = rawSupplyChain.map((row) => ({
-    ticker: row.ticker,
-    direction: row.direction,
-    counterparty_name: row.counterparty_name,
-    is_named_entity: Boolean(row.is_named_entity),
-    material_or_product: row.material_or_product,
-    is_sole_source: Boolean(row.is_sole_source),
-    exposure_pct: row.exposure_pct != null ? Number(row.exposure_pct) : null,
-    source_filing_type: row.source_filing_type,
-    source_filing_date: row.source_filing_date,
-    source_quote: row.source_quote,
-  }));
+const supplyChain: SupplyChainRow[] = rawSupplyChain.map((r) => ({
+  id: Number(r.id),
+  ticker: String(r.ticker),
+  direction: r.direction as SupplyChainRow["direction"],
+  counterparty_name: String(r.counterparty_name),
+  is_named_entity: Boolean(r.is_named_entity),
+  material_or_product: String(r.material_or_product),
+  is_sole_source: Boolean(r.is_sole_source),
+  exposure_pct: r.exposure_pct != null ? Number(r.exposure_pct) : null,
+  source_filing_type: r.source_filing_type ? String(r.source_filing_type) : null,
+  source_filing_date: r.source_filing_date ? String(r.source_filing_date) : null,
+  source_quote: r.source_quote ? String(r.source_quote) : null,
+  source_tier: r.source_tier ? String(r.source_tier) : "sec_filing",
+  source_url: r.source_url ? String(r.source_url) : null,
+  matched_ticker: r.matched_ticker ? String(r.matched_ticker) : null,
+}));
 
   const commodityDrivers: CommodityDriverRow[] = rawDrivers.map((row) => ({
     ticker: row.ticker,
