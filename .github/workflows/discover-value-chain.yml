@@ -31,6 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install "psycopg[binary]" google-genai pydantic requests
           pip install ddgs "psycopg[binary]" requests pydantic google-genai
+          pip install -r requirements.txt
 
       - name: Run Value-Chain Discovery
         env:
