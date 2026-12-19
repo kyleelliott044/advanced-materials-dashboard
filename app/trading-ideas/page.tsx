@@ -3,79 +3,75 @@ import Link from "next/link";
 import { connection } from "next/server";
 import { neon } from "@neondatabase/serverless";
 
-interface OptionSignal {
+interface EquityPositioningRow {
   id: number;
   ticker: string;
   company_name: string;
-  spot_price: string;
+  sub_sector: string | null;
+  key_materials: string | null;
+  spot_price: string | number;
   signal_type: string;
   direction: "Bullish" | "Bearish" | "Neutral / Vol";
-  target_contract: string;
-  expiry_date: string;
   dte: number;
-  strike: string;
-  option_side: "CALL" | "PUT";
-  volume: number;
-  open_interest: number;
-  vol_oi_ratio: string;
-  atm_iv_pct: string | null;
-  hv20_pct: string | null;
-  expected_move_pct: string | null;
-  put_call_vol_ratio: string | null;
+  vol_oi_ratio: string | number | null;
+  atm_iv_pct: string | number | null;
+  hv20_pct: string | number | null;
+  expected_move_pct: string | number | null;
+  put_call_vol_ratio: string | number | null;
+  pct_vs_50d: string | number | null;
+  pct_off_52w_high: string | number | null;
+  put_floor_strike: string | number | null;
+  put_floor_oi: number | null;
+  call_ceiling_strike: string | number | null;
+  call_ceiling_oi: number | null;
+  implied_low: string | number | null;
+  implied_high: string | number | null;
+  next_earnings_date: string | null;
+  earnings_before_expiry: boolean | null;
   rationale: string;
   scanned_at: string;
 }
 
-interface TickerSignalGroup {
-  ticker: string;
-  company_name: string;
-  spot_price: number;
-  atm_iv_pct: string | null;
-  hv20_pct: string | null;
-  expected_move_pct: string | null;
-  put_call_vol_ratio: string | null;
-  signals: OptionSignal[];
+function toNum(v: string | number | null | undefined): number | null {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
 }
 
-function groupByTicker(rows: OptionSignal[]): TickerSignalGroup[] {
-  const map = new Map<string, TickerSignalGroup>();
-
-  for (const row of rows) {
-    const existing = map.get(row.ticker);
-    if (existing) {
-      existing.signals.push(row);
-    } else {
-      map.set(row.ticker, {
-        ticker: row.ticker,
-        company_name: row.company_name,
-        spot_price: Number(row.spot_price),
-        atm_iv_pct: row.atm_iv_pct,
-        hv20_pct: row.hv20_pct,
-        expected_move_pct: row.expected_move_pct,
-        put_call_vol_ratio: row.put_call_vol_ratio,
-        signals: [row],
-      });
-    }
-  }
-
-  return Array.from(map.values());
+function fmtSignedPct(n: number | null): string {
+  if (n == null) return "—";
+  return `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
 }
 
-async function OptionsSignalsTable() {
+function fmtPrice(n: number | null): string {
+  if (n == null || n <= 0) return "—";
+  return `$${n.toFixed(2)}`;
+}
+
+async function EquityPositioningTable() {
   await connection();
   const sql = neon(process.env.DATABASE_URL!);
 
   const rows = (await sql`
     SELECT *
     FROM us_options_signals
-    ORDER BY vol_oi_ratio DESC, open_interest DESC
+    ORDER BY
+      CASE
+        WHEN signal_type IN ('Call Accumulation', 'Hedging Spike') THEN 0
+        WHEN earnings_before_expiry = TRUE OR signal_type IN ('Bullish Skew', 'Heavy Hedging', 'Event / IV Risk') THEN 1
+        ELSE 2
+      END,
+      COALESCE(vol_oi_ratio, 0) DESC,
+      COALESCE(open_interest, 0) DESC
     LIMIT 100;
-  `.catch(() => [])) as OptionSignal[];
+  `.catch(() => [])) as EquityPositioningRow[];
 
-  const groups = groupByTicker(rows);
   const bullishCount = rows.filter((r) => r.direction === "Bullish").length;
   const bearishCount = rows.filter((r) => r.direction === "Bearish").length;
-  const volCount = rows.filter((r) => r.direction === "Neutral / Vol").length;
+  const eventCount = rows.filter(
+    (r) => r.earnings_before_expiry || r.signal_type === "Event / IV Risk"
+  ).length;
+
   const latestScan = rows[0]?.scanned_at
     ? new Date(rows[0].scanned_at).toISOString().replace("T", " ").slice(0, 16) + " UTC"
     : "Not yet scanned";
@@ -85,150 +81,203 @@ async function OptionsSignalsTable() {
       <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-slate-100 font-mono">
-            Trading Ideas — US Advanced Materials Options Signals
+            Equity Positioning &amp; Catalyst Radar
           </h1>
           <p className="mt-1 text-xs text-slate-400">
-            {groups.length} US tickers ({rows.length} setups, &le;60 DTE) grouped by ticker and ranked by Vol/OI sweeps &amp; OI concentration. Last scan:{" "}
+            {rows.length} US advanced materials equities — options-implied support/resistance, ~30d price ranges, trend context &amp; earnings risk. Last scan:{" "}
             <span className="font-mono text-slate-300">{latestScan}</span>
           </p>
         </div>
         <div className="flex flex-wrap gap-2.5 text-xs font-mono">
           <span className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-emerald-300">
-            Bullish: {bullishCount}
+            Bullish Flow: {bullishCount}
           </span>
           <span className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-rose-300">
-            Bearish: {bearishCount}
+            Hedging / Bearish: {bearishCount}
           </span>
           <span className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-amber-300">
-            Vol / Neutral: {volCount}
+            Event / IV Alert: {eventCount}
           </span>
         </div>
       </div>
 
       <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#0d1320]">
-        <table className="min-w-full text-xs">
-          <thead className="bg-[#0b101b] text-left font-mono text-[11px] uppercase tracking-wider text-slate-400 border-b border-slate-800">
+        <table className="min-w-full divide-y divide-slate-800 text-xs">
+          <thead className="bg-[#0b101b] text-left font-mono text-[11px] uppercase tracking-wider text-slate-400">
             <tr>
-              <th className="px-4 py-3">US Ticker</th>
-              <th className="px-4 py-3">Signal</th>
-              <th className="px-4 py-3">Contract (DTE)</th>
-              <th className="px-4 py-3 text-right">Vol / OI</th>
-              <th className="px-4 py-3 text-right">ATM IV vs HV20</th>
-              <th className="px-4 py-3 text-right">Impl. Move</th>
-              <th className="px-4 py-3 text-right">P/C Ratio</th>
-              <th className="px-4 py-3">Material Exposure &amp; Setup</th>
+              <th className="px-4 py-3">Stock &amp; Price</th>
+              <th className="px-4 py-3 text-right">Trend (50D / 52W)</th>
+              <th className="px-4 py-3">Positioning</th>
+              <th className="px-4 py-3">Put Floor &rarr; Call Ceiling</th>
+              <th className="px-4 py-3 text-right">Implied Range</th>
+              <th className="px-4 py-3">Event / IV Risk</th>
+              <th className="px-4 py-3">Flow &amp; Material Context</th>
             </tr>
           </thead>
 
-          {groups.length === 0 ? (
-            <tbody>
+          <tbody className="divide-y divide-slate-800/70">
+            {rows.map((row) => {
+              const spot = toNum(row.spot_price);
+              const vs50 = toNum(row.pct_vs_50d);
+              const off52w = toNum(row.pct_off_52w_high);
+              const putFloor = toNum(row.put_floor_strike);
+              const callCeil = toNum(row.call_ceiling_strike);
+              const impLow = toNum(row.implied_low);
+              const impHigh = toNum(row.implied_high);
+              const expMove = toNum(row.expected_move_pct);
+              const atmIv = toNum(row.atm_iv_pct);
+              const hv20 = toNum(row.hv20_pct);
+              const pcr = toNum(row.put_call_vol_ratio);
+
+              const floorDistPct =
+                spot && putFloor ? ((putFloor / spot) - 1) * 100 : null;
+              const ceilDistPct =
+                spot && callCeil ? ((callCeil / spot) - 1) * 100 : null;
+
+              const earnDateStr = row.next_earnings_date
+                ? new Date(row.next_earnings_date).toISOString().slice(0, 10)
+                : null;
+
+              return (
+                <tr key={row.id} className="hover:bg-slate-800/40 transition-colors">
+                  {/* Stock & Price (Deep-links to Dossier Drawer) */}
+                  <td className="px-4 py-3 align-top">
+                    <Link
+                      href={`/?ticker=${encodeURIComponent(row.ticker)}`}
+                      className="font-mono text-sm font-bold text-sky-400 hover:underline"
+                    >
+                      {row.ticker}
+                    </Link>
+                    <div className="font-mono text-xs font-semibold text-slate-100 mt-0.5">
+                      {fmtPrice(spot)}
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate max-w-[140px]">
+                      {row.company_name}
+                    </div>
+                  </td>
+
+                  {/* Trend: vs 50D SMA & % off 52W High */}
+                  <td className="px-4 py-3 align-top text-right font-mono whitespace-nowrap">
+                    <div
+                      className={
+                        vs50 == null
+                          ? "text-slate-400"
+                          : vs50 >= 0
+                          ? "text-emerald-300 font-semibold"
+                          : "text-rose-300 font-semibold"
+                      }
+                    >
+                      {fmtSignedPct(vs50)}{" "}
+                      <span className="text-[10px] font-normal text-slate-500">50D</span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      {fmtSignedPct(off52w)}{" "}
+                      <span className="text-[10px] text-slate-500">52W</span>
+                    </div>
+                  </td>
+
+                  {/* Positioning Badge + P/C Ratio */}
+                  <td className="px-4 py-3 align-top whitespace-nowrap">
+                    <span
+                      className={`inline-flex rounded-md px-2 py-0.5 font-mono text-[11px] font-medium ${
+                        row.direction === "Bullish"
+                          ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                          : row.direction === "Bearish"
+                          ? "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                          : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                      }`}
+                    >
+                      {row.signal_type}
+                    </span>
+                    <div className="mt-1 font-mono text-[11px] text-slate-400">
+                      P/C: <span className="text-slate-200">{pcr != null ? pcr.toFixed(2) : "—"}</span>
+                    </div>
+                  </td>
+
+                  {/* Put Floor -> Call Ceiling */}
+                  <td className="px-4 py-3 align-top font-mono whitespace-nowrap">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-emerald-300 font-semibold">
+                        {putFloor != null ? `$${putFloor.toFixed(0)}` : "—"}
+                      </span>
+                      <span className="text-slate-500">&rarr;</span>
+                      <span className="text-rose-300 font-semibold">
+                        {callCeil != null ? `$${callCeil.toFixed(0)}` : "—"}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">
+                      {floorDistPct != null ? `${floorDistPct.toFixed(1)}%` : "—"} /{" "}
+                      {ceilDistPct != null ? `+${ceilDistPct.toFixed(1)}%` : "—"}
+                    </div>
+                  </td>
+
+                  {/* Implied Price Range */}
+                  <td className="px-4 py-3 align-top text-right font-mono whitespace-nowrap">
+                    {impLow != null && impHigh != null ? (
+                      <>
+                        <div className="text-slate-100 font-semibold">
+                          ${impLow.toFixed(0)} – ${impHigh.toFixed(0)}
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          &plusmn;{expMove?.toFixed(1)}% ({row.dte}d)
+                        </div>
+                      </>
+                    ) : (
+                      <span className="text-slate-500">—</span>
+                    )}
+                  </td>
+
+                  {/* Event / IV Risk */}
+                  <td className="px-4 py-3 align-top font-mono whitespace-nowrap">
+                    {earnDateStr ? (
+                      <div className="mb-1">
+                        <span
+                          className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            row.earnings_before_expiry
+                              ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                              : "bg-slate-800 text-slate-300 border border-slate-700"
+                          }`}
+                        >
+                          EARN {earnDateStr.slice(5)}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="text-[10px] text-slate-500 mb-1">No near earn</div>
+                    )}
+                    <div className="text-[11px] text-slate-300">
+                      IV {atmIv != null ? `${atmIv.toFixed(0)}%` : "—"}
+                      <span className="text-slate-500"> / </span>
+                      <span className="text-slate-400">
+                        HV {hv20 != null ? `${hv20.toFixed(0)}%` : "—"}
+                      </span>
+                    </div>
+                  </td>
+
+                  {/* Flow Note & T2 Material Context */}
+                  <td className="px-4 py-3 align-top max-w-sm">
+                    <div className="text-slate-200 leading-relaxed">{row.rationale}</div>
+                    {(row.sub_sector || row.key_materials) && (
+                      <div className="mt-1 text-[11px] text-slate-400 truncate max-w-sm">
+                        <span className="text-sky-400/90">{row.sub_sector}</span>
+                        {row.key_materials && row.key_materials !== row.sub_sector
+                          ? ` • ${row.key_materials}`
+                          : ""}
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+
+            {rows.length === 0 && (
               <tr>
-                <td colSpan={8} className="px-4 py-10 text-center font-mono text-slate-400">
-                  No US advanced materials options signals populated yet. Run{" "}
+                <td colSpan={7} className="px-4 py-10 text-center font-mono text-slate-400">
+                  No equity positioning profiles populated yet. Run{" "}
                   <code className="text-sky-400">python pipeline/scan_us_options.py</code> to refresh.
                 </td>
               </tr>
-            </tbody>
-          ) : (
-            groups.map((group, groupIdx) => (
-              <tbody
-                key={group.ticker}
-                className={groupIdx > 0 ? "border-t border-slate-700/80" : ""}
-              >
-                {group.signals.map((row, idx) => (
-                  <tr
-                    key={row.id}
-                    className={`hover:bg-slate-800/40 transition-colors ${
-                      idx > 0 ? "border-t border-slate-800/50" : ""
-                    }`}
-                  >
-                    {idx === 0 && (
-                      <td
-                        rowSpan={group.signals.length}
-                        className="px-4 py-3 align-top font-mono font-semibold text-slate-100 border-r border-slate-800/60 bg-[#0b101b]/40"
-                      >
-                        <div className="flex items-center gap-2">
-                          <Link href="/" className="text-sky-400 hover:underline">
-                            {group.ticker}
-                          </Link>
-                          {group.signals.length > 1 && (
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-normal text-slate-400">
-                              {group.signals.length}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-0.5 text-[11px] font-normal text-slate-400">
-                          {Number.isFinite(group.spot_price) && group.spot_price > 0
-                            ? `$${group.spot_price.toFixed(2)}`
-                            : "—"}
-                        </div>
-                      </td>
-                    )}
-
-                    <td className="px-4 py-3">
-                      <span
-                        className={`inline-flex rounded-md px-2 py-0.5 font-mono text-[11px] font-medium ${
-                          row.direction === "Bullish"
-                            ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                            : row.direction === "Bearish"
-                            ? "bg-rose-500/15 text-rose-300 border border-rose-500/30"
-                            : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
-                        }`}
-                      >
-                        {row.signal_type}
-                      </span>
-                    </td>
-
-                    <td className="px-4 py-3 font-mono text-slate-200">
-                      ${Number(row.strike).toFixed(2)} {row.option_side}
-                      <div className="text-[11px] text-slate-500">
-                        {new Date(row.expiry_date).toISOString().slice(0, 10)} ({row.dte}d)
-                      </div>
-                    </td>
-
-                    <td className="px-4 py-3 text-right font-mono font-semibold text-slate-100">
-                      {Number(row.vol_oi_ratio) > 0
-                        ? `${Number(row.vol_oi_ratio).toFixed(2)}x`
-                        : "OI Wall"}
-                      <div className="text-[11px] font-normal text-slate-400">
-                        {row.volume.toLocaleString()} / {row.open_interest.toLocaleString()}
-                      </div>
-                    </td>
-
-                    {idx === 0 && (
-                      <>
-                        <td
-                          rowSpan={group.signals.length}
-                          className="px-4 py-3 align-top text-right font-mono text-slate-200"
-                        >
-                          {group.atm_iv_pct ? `${group.atm_iv_pct}%` : "—"} /{" "}
-                          <span className="text-slate-400">
-                            {group.hv20_pct ? `${group.hv20_pct}%` : "—"}
-                          </span>
-                        </td>
-                        <td
-                          rowSpan={group.signals.length}
-                          className="px-4 py-3 align-top text-right font-mono text-slate-200"
-                        >
-                          {group.expected_move_pct ? `±${group.expected_move_pct}%` : "—"}
-                        </td>
-                        <td
-                          rowSpan={group.signals.length}
-                          className="px-4 py-3 align-top text-right font-mono text-slate-300"
-                        >
-                          {group.put_call_vol_ratio ?? "—"}
-                        </td>
-                      </>
-                    )}
-
-                    <td className="px-4 py-3 max-w-md text-slate-300 leading-relaxed">
-                      {row.rationale}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            ))
-          )}
+            )}
+          </tbody>
         </table>
       </div>
     </>
@@ -255,7 +304,7 @@ export default function TradingIdeasPage() {
             </Link>
           </div>
           <span className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-400">
-            Trading Ideas
+            Equity Positioning Radar
           </span>
         </div>
       </header>
@@ -264,11 +313,11 @@ export default function TradingIdeasPage() {
         <Suspense
           fallback={
             <div className="text-xs font-mono text-slate-400">
-              Loading US advanced materials options signals...
+              Loading equity positioning &amp; options levels...
             </div>
           }
         >
-          <OptionsSignalsTable />
+          <EquityPositioningTable />
         </Suspense>
       </main>
     </div>
