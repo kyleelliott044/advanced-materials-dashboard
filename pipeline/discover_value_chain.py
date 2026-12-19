@@ -6,6 +6,7 @@ import time
 import traceback
 from datetime import date
 from typing import List, Optional
+from urllib.parse import urlparse
 
 import psycopg
 import requests
@@ -30,6 +31,17 @@ TARGET_TICKER = (os.environ.get("TARGET_TICKER") or "").strip().upper()
 SEARCH_TIMEOUT = 20
 SNIPPET_CHARS = 800          # per-result snippet cap
 SNIPPET_CHAR_BUDGET = 16000  # whole results are dropped, never cut mid-entry
+COMPETITOR_QUERY_PRODUCTS = int(os.environ.get("COMPETITOR_QUERY_PRODUCTS", "4"))
+
+# Sites that publish templated, modeled or unverified supplier/customer maps.
+# A judgement call: override with BLOCKED_DOMAINS="a.com,b.com" (empty string = block nothing).
+BLOCKED_DOMAINS = [
+    d.strip().lower()
+    for d in os.environ.get(
+        "BLOCKED_DOMAINS", "makesureiknowit.com,titanstockanalysis.com,wafergraph.com"
+    ).split(",")
+    if d.strip()
+]
 
 
 def _env_list(name: str, default: list[str]) -> list[str]:
@@ -92,6 +104,23 @@ def _norm_name(name: str) -> str:
         (name or "").lower(),
     )
     return re.sub(r"[^a-z0-9]", "", cleaned)
+
+
+def _is_blocked(url: str) -> bool:
+    host = (urlparse(url or "").hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in BLOCKED_DOMAINS)
+
+
+def _described_as_affiliate(name: str, context_lower: str) -> bool:
+    """True if the snippets call this company a subsidiary / affiliate / wholly-owned unit."""
+    words = re.findall(r"[a-z0-9]+", (name or "").lower())
+    key = next((w for w in words if len(w) >= 4), "")
+    if not key:
+        return False
+    kw = r"(?:subsidiar\w*|wholly[- ]owned|100%[- ]owned|affiliate\w*)"
+    k = re.escape(key)
+    pat = rf"{k}[^.\n]{{0,80}}{kw}|{kw}[^.\n]{{0,80}}{k}"
+    return re.search(pat, context_lower) is not None
 
 
 def connect_db():
@@ -227,7 +256,7 @@ def record_attempt(conn, ticker: str, links_found: int):
         )
 
 
-def fetch_company_materials(conn, ticker: str) -> tuple[list[str], list[str]]:
+def fetch_company_materials(conn, ticker: str) -> tuple[list[str], list[str], set[str]]:
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -238,13 +267,15 @@ def fetch_company_materials(conn, ticker: str) -> tuple[list[str], list[str]]:
             """,
             (ticker,),
         )
-        sold_t2, consumed = [], []
+        sold_t2, consumed, self_made = [], [], set()
         for cname, tier, role in cur.fetchall():
-            if role in ("sells", "makes_captive") and tier == "T2" and cname not in sold_t2:
-                sold_t2.append(cname)
+            if role in ("sells", "makes_captive"):
+                self_made.add((cname or "").strip().lower())
+                if tier == "T2" and cname not in sold_t2:
+                    sold_t2.append(cname)
             elif role == "consumes" and cname not in consumed:
                 consumed.append(cname)
-        return sold_t2, consumed
+        return sold_t2, consumed, self_made
 
 
 # ---------------------------------------------------------------------------
@@ -446,31 +477,57 @@ def discover_suppliers_and_competitors(
     sub_sector: str,
     sold_t2: list[str],
     consumed_inputs: list[str],
+    self_made: Optional[set[str]] = None,
 ) -> Optional[list[DiscoveredLink]]:
     """
     Returns a list (possibly empty) when extraction actually ran, or None when it
     could not run (no search results, or every LLM provider failed). Callers must
     treat None as "retry later", not as "no relationships exist".
     """
+    # Inputs the company itself makes or sells return its own product pages, not
+    # third-party suppliers, and crowd competitor evidence out of the snippet budget.
+    self_made = self_made or set()
+    external_inputs = [i for i in consumed_inputs if i.strip().lower() not in self_made]
+    captive_inputs = [i for i in consumed_inputs if i.strip().lower() in self_made]
+    if captive_inputs:
+        print(f"[{ticker}] Skipping supplier search for self-produced inputs: {captive_inputs}", flush=True)
+
     # One short query per product / input: long keyword lists match nothing.
-    queries = [f"{company_name} competitors {p}" for p in sold_t2[:2]] or [
-        f"{company_name} competitors {sub_sector}"
-    ]
-    queries += [f"{company_name} {i} supplier" for i in consumed_inputs[:3]] or [
-        f"{company_name} raw material suppliers"
-    ]
+    queries = [
+        f"{company_name} competitors {p}" for p in sold_t2[:COMPETITOR_QUERY_PRODUCTS]
+    ] or [f"{company_name} competitors {sub_sector}"]
+    if external_inputs:
+        queries += [f"{company_name} {i} supplier" for i in external_inputs[:3]]
+    elif not consumed_inputs and os.environ.get("GENERIC_SUPPLIER_QUERY"):
+        queries.append(f"{company_name} raw material suppliers")
+    else:
+        print(
+            f"[{ticker}] No external inputs to search suppliers for "
+            f"(self-made={len(self_made)}); skipping supplier queries.",
+            flush=True,
+        )
 
     results = _web_search(queries, max_per_query=4)
+    blocked = [r["url"] for r in results if _is_blocked(r["url"])]
+    if blocked:
+        print(f"[{ticker}] Dropped {len(blocked)} result(s) from blocked domains: {blocked}", flush=True)
+        results = [r for r in results if not _is_blocked(r["url"])]
     if not results:
         print(f"[{ticker}] No search results; skipping LLM extraction.", flush=True)
         return None
 
     search_context, included = _format_snippets(results)
     if os.environ.get("DEBUG_SNIPPETS"):
-        print(f"[{ticker}] ---- SNIPPETS ----\n{search_context}\n[{ticker}] ---- END ----", flush=True)
+        print(f"[{ticker}] ---- SNIPPETS ----", flush=True)
+        for i, r in enumerate(included, 1):
+            print(f"[{i}] {r.get('title', '')} | {r['url']}\n    {(r.get('snippet') or '')[:250]!r}", flush=True)
+        print(f"[{ticker}] ---- END ----", flush=True)
     allowed_urls = {r["url"] for r in included}
     ctx_norm = re.sub(r"[^a-z0-9]", "", search_context.lower())
+    ctx_lower = search_context.lower()
     self_nk = _norm_name(company_name)
+    first_word = (company_name.strip().split() or [""])[0]
+    brand = _norm_name(first_word)  # e.g. "Shin-Etsu" -> "shinetsu"
 
     prompt = f"""
     Extract verified direct competitors ('competitor') and upstream suppliers ('upstream_supplier')
@@ -484,6 +541,13 @@ def discover_suppliers_and_competitors(
     Do not list customers of {company_name}, or companies that {company_name} supplies.
     A 'competitor' must sell products that directly overlap {company_name}'s products.
     If a snippet is ambiguous about direction, omit the company.
+    Do not list subsidiaries, divisions or affiliates of {company_name} (for example companies that
+    share its group name); they are the same corporate group, not rivals or suppliers.
+    An 'upstream_supplier' must sell raw materials, feedstock, intermediates or components that
+    {company_name} consumes in production, and the snippet must say or clearly imply WHAT is supplied.
+    Exclude equipment, machinery and tooling vendors, and any company named only in a generic list.
+    Ignore any source that says its supplier or customer lists are modeled, estimated, templated or
+    not individually confirmed for {company_name}.
 
     SEARCH SNIPPETS:
     {search_context}
@@ -495,6 +559,14 @@ def discover_suppliers_and_competitors(
             nk = _norm_name(l.counterparty_name)
             if not nk or nk == self_nk:
                 rejected.append((l.counterparty_name, "self/empty"))
+                continue
+            if len(brand) >= 6 and nk.startswith(brand):
+                rejected.append((l.counterparty_name, "possible affiliate"))
+                continue
+            if (l.direction or "").strip().lower() == "upstream_supplier" and _described_as_affiliate(
+                l.counterparty_name, ctx_lower
+            ):
+                rejected.append((l.counterparty_name, "described as subsidiary/affiliate"))
                 continue
             # Name must appear in the retrieved text, otherwise it is likely hallucinated.
             if len(nk) >= 3 and nk not in ctx_norm:
@@ -623,14 +695,15 @@ def main():
         print(f"Starting web-grounded value-chain discovery for {len(targets)} ticker(s)...", flush=True)
 
         for ticker, company_name, sub_sector in targets:
-            sold_t2, consumed = fetch_company_materials(conn, ticker)
+            sold_t2, consumed, self_made = fetch_company_materials(conn, ticker)
             print(
-                f"[{ticker}] {company_name} | T2={len(sold_t2)}, Inputs={len(consumed)}",
+                f"[{ticker}] {company_name} | T2={len(sold_t2)}, Inputs={len(consumed)}, "
+                f"SelfMade={len(self_made)}",
                 flush=True,
             )
             try:
                 links = discover_suppliers_and_competitors(
-                    company_name, ticker, sub_sector, sold_t2, consumed
+                    company_name, ticker, sub_sector, sold_t2, consumed, self_made
                 )
                 if links is None:
                     failures += 1
