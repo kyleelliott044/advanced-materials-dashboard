@@ -1,0 +1,41 @@
+name: Discover Value Chain (Web-Grounded)
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_limit:
+        description: "Max tickers to process in this run"
+        required: false
+        default: "15"
+      target_ticker:
+        description: "Optional: single ticker to test (e.g. 4063.T)"
+        required: false
+        default: ""
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Value-Chain Discovery
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BATCH_LIMIT: ${{ github.event.inputs.batch_limit || '15' }}
+          TARGET_TICKER: ${{ github.event.inputs.target_ticker || '' }}
+        run: python pipeline/discover_value_chain.py
