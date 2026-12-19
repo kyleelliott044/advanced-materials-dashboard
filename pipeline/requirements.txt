@@ -6,3 +6,4 @@ google-genai
 pydantic
 beautifulsoup4
 ddgs
+keenable
