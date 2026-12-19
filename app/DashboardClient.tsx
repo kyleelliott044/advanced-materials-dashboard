@@ -799,14 +799,14 @@ export default function DashboardClient({
       linksByTicker.set(l.ticker, arr);
     }
 
-    const map: Record<string, RolledUpDrivers> = {};
-    for (const eq of equities) {
+   for (const eq of equities) {
       const tLinks = linksByTicker.get(eq.ticker) || [];
       const soldT2 = tLinks.filter((l) => {
         if (l.role !== "sells" && l.role !== "makes_captive") return false;
         const m = matMap.get(l.material_id);
         return Boolean(m && m.tier === "T2");
       });
+      const distinctSoldT2Count = new Set(soldT2.map((l) => l.material_id)).size;
 
       const costCodes: string[] = [];
       const unlogged: string[] = [];
@@ -824,11 +824,11 @@ export default function DashboardClient({
       }
 
       map[eq.ticker] = {
-        activeProductCount: soldT2.length,
+        activeProductCount: distinctSoldT2Count,
         costInputCodes: costCodes,
         demandProxyCodes: [],
         unloggedMaterials: unlogged,
-        isProductDerived: soldT2.length > 0 || costCodes.length > 0,
+        isProductDerived: distinctSoldT2Count > 0 || costCodes.length > 0,
       };
     }
     return map;
