@@ -140,6 +140,7 @@ export interface MacroNarrativeRow {
 }
 
 export interface SupplyChainRow {
+  id?: number;
   ticker: string;
   direction: "upstream_supplier" | "downstream_customer" | "competitor" | string;
   counterparty_name: string;
@@ -150,6 +151,9 @@ export interface SupplyChainRow {
   source_filing_type: string | null;
   source_filing_date: string | null;
   source_quote: string | null;
+  source_tier?: "sec_filing" | "web_grounded" | string | null;
+  source_url?: string | null;
+  matched_ticker?: string | null;
 }
 
 export interface CommodityDriverRow {
@@ -647,6 +651,9 @@ export default function DashboardClient({
   >("commodities");
   const [dossierTab, setDossierTab] = useState<DossierTab>("products");
   const [showExcluded, setShowExcluded] = useState(false);
+  const [scSourceFilter, setScSourceFilter] = useState<"all" | "sec_filing">(
+    "all"
+  );
 
   const [search, setSearch] = useState("");
   const [sectorFilter, setSectorFilter] = useState("ALL");
@@ -660,7 +667,9 @@ export default function DashboardClient({
     string | null
   >(null);
   const [selectedTicker, setSelectedTicker] = useState<string | null>(null);
-  const [highlightedProductName, setHighlightedProductName] = useState<string | null>(null);
+  const [highlightedProductName, setHighlightedProductName] = useState<
+    string | null
+  >(null);
   const [feedThemeFilter, setFeedThemeFilter] = useState("ALL");
   const [isLight, setIsLight] = useState(false);
 
@@ -685,7 +694,7 @@ export default function DashboardClient({
     return () =>
       window.removeEventListener("terminal:select-ticker", handleSelectTicker);
   }, []);
-  
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const tickerParam = params.get("ticker");
@@ -722,6 +731,7 @@ export default function DashboardClient({
     if (selectedTicker) {
       setDossierTab("products");
       setShowExcluded(false);
+      setScSourceFilter("all");
     }
   }, [selectedTicker]);
 
@@ -796,7 +806,7 @@ export default function DashboardClient({
     return map;
   }, [productProfiles]);
 
-// Product rollup per company: strictly verified `company_material_links` (no legacy fallback)
+  // Product rollup per company: strictly verified `company_material_links` (no legacy fallback)
   const tickerRollupMap = useMemo(() => {
     const matMap = new Map<number, MaterialRecord>();
     for (const m of materials) matMap.set(m.id, m);
@@ -1275,82 +1285,82 @@ export default function DashboardClient({
     return materialLinks.filter((l) => l.ticker === selectedTicker);
   }, [selectedTicker, materialLinks]);
 
-const PRODUCT_ACRONYMS = new Set([
-  "ndfeb", "smco", "sic", "gan", "gaas", "inp", "soi", "cmp", "euv", "arf",
-  "krf", "oled", "mlcc", "ccl", "abf", "hbm", "ic", "rf", "ev", "pvc", "ptfe",
-  "pfa", "pvdf", "peek", "pps", "mdi", "tdi", "pan", "lipf6", "pgm", "nf3",
-  "wf6", "ald", "cvd", "pfsa", "uhmwpe", "lcp", "tpu", "eva", "epdm", "led",
-]);
+  const PRODUCT_ACRONYMS = new Set([
+    "ndfeb", "smco", "sic", "gan", "gaas", "inp", "soi", "cmp", "euv", "arf",
+    "krf", "oled", "mlcc", "ccl", "abf", "hbm", "ic", "rf", "ev", "pvc", "ptfe",
+    "pfa", "pvdf", "peek", "pps", "mdi", "tdi", "pan", "lipf6", "pgm", "nf3",
+    "wf6", "ald", "cvd", "pfsa", "uhmwpe", "lcp", "tpu", "eva", "epdm", "led",
+  ]);
 
-function formatProductTitle(raw: string): string {
-  const trimmed = (raw || "").trim();
-  if (!trimmed) return "";
-  return trimmed
-    .split(/\s+/)
-    .map((word, idx) => {
-      // Preserve hyphenated compounds like "Lithium-Ion" or "Silicon-Carbon"
-      if (word.includes("-")) {
-        return word
-          .split("-")
-          .map((part) => {
-            const low = part.toLowerCase();
-            if (PRODUCT_ACRONYMS.has(low)) return part.toUpperCase();
-            return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
-          })
-          .join("-");
-      }
-      const clean = word.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
-      if (PRODUCT_ACRONYMS.has(clean)) {
-        return word.toUpperCase();
-      }
-      const lower = word.toLowerCase();
-      if (idx > 0 && ["and", "or", "of", "for", "in", "to", "with"].includes(lower)) {
-        return lower;
-      }
-      return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
-    })
-    .join(" ");
-}
+  function formatProductTitle(raw: string): string {
+    const trimmed = (raw || "").trim();
+    if (!trimmed) return "";
+    return trimmed
+      .split(/\s+/)
+      .map((word, idx) => {
+        // Preserve hyphenated compounds like "Lithium-Ion" or "Silicon-Carbon"
+        if (word.includes("-")) {
+          return word
+            .split("-")
+            .map((part) => {
+              const low = part.toLowerCase();
+              if (PRODUCT_ACRONYMS.has(low)) return part.toUpperCase();
+              return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
+            })
+            .join("-");
+        }
+        const clean = word.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+        if (PRODUCT_ACRONYMS.has(clean)) {
+          return word.toUpperCase();
+        }
+        const lower = word.toLowerCase();
+        if (idx > 0 && ["and", "or", "of", "for", "in", "to", "with"].includes(lower)) {
+          return lower;
+        }
+        return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+      })
+      .join(" ");
+  }
 
-// Feedstock compatibility rules so company-wide `consumes` rows attach only to chemically relevant T2 products
-const T2_ALLOWED_INPUTS: [RegExp, RegExp][] = [
-  [/magnet|ndfeb|smco/i, /\b(rare\s+earth|ndpr|neodymium|praseodymium|dysprosium|terbium|samarium|cobalt|iron|boron)\b/i],
-  [/silicone|siloxane/i, /\b(silicon|quartz|silica|methanol|methyl\s+chloride|caustic\s+soda|chlorine|platinum)\b/i],
-  [/silicon\s+wafer|polysilicon|semiconductor\s+silicon|soi\s+wafer/i, /\b(silicon|quartz|silica|polysilicon|chlorine|hydrogen|hydrofluoric|caustic\s+soda)\b/i],
-  [/silicon\s+carbide|sic/i, /\b(silicon|quartz|silica|coke|graphite|carbon)\b/i],
-  [/anode/i, /\b(graphite|coke|coal\s+tar|silicon|silane|pitch)\b/i],
-  [/cathode/i, /\b(lithium|nickel|cobalt|manganese|phosphate|iron|soda\s+ash|caustic\s+soda|sulfuric)\b/i],
-  [/electrolyte|lipf6/i, /\b(lithium|fluorspar|hydrofluoric|phosphor|carbonate|solvent)\b/i],
-  [/fluoropolymer|ptfe|pfa|pvdf/i, /\b(fluorspar|hydrofluoric|chlorine|chloroform|methane|ethylene)\b/i],
-  [/carbon\s+fiber|prepreg|aramid/i, /\b(pan|acrylonitrile|propylene|ammonia|epoxy|bisphenol|epichlorohydrin|phenylene)\b/i],
-  [/steel|superalloy|alloy|titanium/i, /\b(iron|steel|nickel|cobalt|chromium|molybdenum|tungsten|titanium|vanadium|niobium|manganese|scrap)\b/i],
-  [/photoresist|cmp|slurr|electronic\s+gas|specialty\s+gas/i, /\b(silica|quartz|cerium|alumina|fluorspar|hydrofluoric|ammonia|chlorine|tungsten|silane|germanium|gallium|natural\s+gas)\b/i],
-  [/glass|optical\s+fiber/i, /\b(quartz|silica|soda\s+ash|boron|alumina|germanium|titanium|platinum)\b/i],
-];
+  // Feedstock compatibility rules so company-wide `consumes` rows attach only to chemically relevant T2 products
+  const T2_ALLOWED_INPUTS: [RegExp, RegExp][] = [
+    [/magnet|ndfeb|smco/i, /\b(rare\s+earth|ndpr|neodymium|praseodymium|dysprosium|terbium|samarium|cobalt|iron|boron)\b/i],
+    [/silicone|siloxane/i, /\b(silicon|quartz|silica|methanol|methyl\s+chloride|caustic\s+soda|chlorine|platinum)\b/i],
+    [/silicon\s+wafer|polysilicon|semiconductor\s+silicon|soi\s+wafer/i, /\b(silicon|quartz|silica|polysilicon|chlorine|hydrogen|hydrofluoric|caustic\s+soda)\b/i],
+    [/silicon\s+carbide|sic/i, /\b(silicon|quartz|silica|coke|graphite|carbon)\b/i],
+    [/anode/i, /\b(graphite|coke|coal\s+tar|silicon|silane|pitch)\b/i],
+    [/cathode/i, /\b(lithium|nickel|cobalt|manganese|phosphate|iron|soda\s+ash|caustic\s+soda|sulfuric)\b/i],
+    [/electrolyte|lipf6/i, /\b(lithium|fluorspar|hydrofluoric|phosphor|carbonate|solvent)\b/i],
+    [/fluoropolymer|ptfe|pfa|pvdf/i, /\b(fluorspar|hydrofluoric|chlorine|chloroform|methane|ethylene)\b/i],
+    [/carbon\s+fiber|prepreg|aramid/i, /\b(pan|acrylonitrile|propylene|ammonia|epoxy|bisphenol|epichlorohydrin|phenylene)\b/i],
+    [/steel|superalloy|alloy|titanium/i, /\b(iron|steel|nickel|cobalt|chromium|molybdenum|tungsten|titanium|vanadium|niobium|manganese|scrap)\b/i],
+    [/photoresist|cmp|slurr|electronic\s+gas|specialty\s+gas/i, /\b(silica|quartz|cerium|alumina|fluorspar|hydrofluoric|ammonia|chlorine|tungsten|silane|germanium|gallium|natural\s+gas)\b/i],
+    [/glass|optical\s+fiber/i, /\b(quartz|silica|soda\s+ash|boron|alumina|germanium|titanium|platinum)\b/i],
+  ];
 
-function isInputRelevantToProduct(
-  t2CanonicalName: string,
-  productTitle: string,
-  inputCanonicalName: string,
-  t2Group: string,
-  inputGroup: string
-): boolean {
-  const target = `${t2CanonicalName} ${productTitle}`;
-  for (const [prodRe, allowedInputRe] of T2_ALLOWED_INPUTS) {
-    if (prodRe.test(target)) {
-      return allowedInputRe.test(inputCanonicalName);
+  function isInputRelevantToProduct(
+    t2CanonicalName: string,
+    productTitle: string,
+    inputCanonicalName: string,
+    t2Group: string,
+    inputGroup: string
+  ): boolean {
+    const target = `${t2CanonicalName} ${productTitle}`;
+    for (const [prodRe, allowedInputRe] of T2_ALLOWED_INPUTS) {
+      if (prodRe.test(target)) {
+        return allowedInputRe.test(inputCanonicalName);
+      }
     }
+    // Fallback: match if they share a broad domain (e.g. both metals or both chemicals/polymers)
+    const g1 = t2Group.toLowerCase();
+    const g2 = inputGroup.toLowerCase();
+    if (g1.includes("magnet") || g1.includes("rare earth")) {
+      return g2.includes("rare earth") || g2.includes("metal");
+    }
+    return true;
   }
-  // Fallback: match if they share a broad domain (e.g. both metals or both chemicals/polymers)
-  const g1 = t2Group.toLowerCase();
-  const g2 = inputGroup.toLowerCase();
-  if (g1.includes("magnet") || g1.includes("rare earth")) {
-    return g2.includes("rare earth") || g2.includes("metal");
-  }
-  return true;
-}
-  
-const selectedEquityProducts = useMemo(() => {
+
+  const selectedEquityProducts = useMemo(() => {
     if (!selectedTicker) return [];
 
     // 1. Prefer verified T2 sells / makes_captive rows from `company_material_links`
@@ -1360,7 +1370,7 @@ const selectedEquityProducts = useMemo(() => {
       return Boolean(mat && mat.tier === "T2");
     });
 
-if (soldOrCaptive.length > 0) {
+    if (soldOrCaptive.length > 0) {
       const allConsumedLinks = selectedEquityMaterialLinks.filter(
         (l) => l.role === "consumes"
       );
@@ -1440,6 +1450,19 @@ if (soldOrCaptive.length > 0) {
             };
           });
 
+        const peers = Array.from(
+          new Set(
+            materialLinks
+              .filter(
+                (l) =>
+                  l.material_id === matId &&
+                  l.ticker !== selectedTicker &&
+                  (l.role === "sells" || l.role === "makes_captive")
+              )
+              .map((l) => l.ticker)
+          )
+        );
+
         return {
           id: `link-${selectedTicker}-${matId}-${idx}`,
           ticker: selectedTicker,
@@ -1467,7 +1490,7 @@ if (soldOrCaptive.length > 0) {
           },
           pricing_structure: null,
           revenue: { basis: "business_unit", share_pct: null },
-          peers: [],
+          peers,
           src: { type: "filing", ref: primary.source_section },
           conf: (primary.confidence as "high" | "med" | "low") || "high",
         };
@@ -1484,6 +1507,7 @@ if (soldOrCaptive.length > 0) {
   }, [
     selectedTicker,
     selectedEquityMaterialLinks,
+    materialLinks,
     materialById,
     selectedEquity,
     tickerProductsMap,
@@ -1567,62 +1591,168 @@ if (soldOrCaptive.length > 0) {
     ? tickerSupplyChainMap[selectedTicker] || []
     : [];
 
-  // Deduplicate repeated counterparties (e.g., Evonik or downstream OEMs) per direction
-  const { upstreamSuppliers, filingCompetitors, downstreamCustomers } =
-    useMemo(() => {
-      const groupByCounterparty = (rows: SupplyChainRow[]) => {
-        const map = new Map<string, SupplyChainRow>();
-        for (const r of rows) {
-          const key = r.counterparty_name
-            .toLowerCase()
-            .replace(
-              /\b(ag|se|sa|nv|inc|corp|corporation|co|ltd|limited|plc|gmbh|kgaa|holdings?|group|industries)\b/g,
-              ""
+  // Deduplicate repeated counterparties, prefer SEC 10-K over web_grounded, and compute Shared T2 peers
+  const {
+    upstreamSuppliers,
+    filingCompetitors,
+    sharedT2Peers,
+    downstreamCustomers,
+  } = useMemo(() => {
+    const normName = (name: string) =>
+      name
+        .toLowerCase()
+        .replace(
+          /\b(ag|se|sa|nv|inc|corp|corporation|co|ltd|limited|plc|gmbh|kgaa|holdings?|group|industries)\b/g,
+          ""
+        )
+        .replace(/[^a-z0-9]/g, "");
+
+    const eqByTicker = new Map<string, EquityRow>();
+    const tickerByNormName = new Map<string, string>();
+    for (const eq of equities) {
+      eqByTicker.set(eq.ticker, eq);
+      const nk = normName(eq.company_name);
+      if (nk) tickerByNormName.set(nk, eq.ticker);
+    }
+
+    const tierRank = (tier?: string | null) =>
+      tier === "web_grounded" ? 1 : 0;
+
+    const groupByCounterparty = (rows: SupplyChainRow[]) => {
+      const filtered =
+        scSourceFilter === "sec_filing"
+          ? rows.filter(
+              (r) => (r.source_tier || "sec_filing") !== "web_grounded"
             )
-            .replace(/[^a-z0-9]/g, "");
-          const bucket = key || r.counterparty_name.toLowerCase();
-          const existing = map.get(bucket);
-          if (!existing) {
-            map.set(bucket, { ...r });
-          } else {
-            if (
-              r.material_or_product &&
-              !existing.material_or_product
-                .toLowerCase()
-                .includes(r.material_or_product.toLowerCase())
-            ) {
-              existing.material_or_product = `${existing.material_or_product} • ${r.material_or_product}`;
-            }
-            existing.is_sole_source =
-              existing.is_sole_source || r.is_sole_source;
-            if (
-              r.exposure_pct != null &&
-              (existing.exposure_pct == null ||
-                r.exposure_pct > existing.exposure_pct)
-            ) {
-              existing.exposure_pct = r.exposure_pct;
-            }
+          : rows;
+
+      const sorted = [...filtered].sort(
+        (a, b) => tierRank(a.source_tier) - tierRank(b.source_tier)
+      );
+
+      const map = new Map<string, SupplyChainRow>();
+      for (const r of sorted) {
+        const key = normName(r.counterparty_name);
+        const bucket = key || r.counterparty_name.toLowerCase();
+        const resolvedTicker =
+          r.matched_ticker || (key ? tickerByNormName.get(key) || null : null);
+
+        const existing = map.get(bucket);
+        if (!existing) {
+          map.set(bucket, {
+            ...r,
+            source_tier: r.source_tier || "sec_filing",
+            matched_ticker: resolvedTicker,
+          });
+        } else {
+          if (
+            r.material_or_product &&
+            !existing.material_or_product
+              .toLowerCase()
+              .includes(r.material_or_product.toLowerCase())
+          ) {
+            existing.material_or_product = `${existing.material_or_product} • ${r.material_or_product}`;
+          }
+          existing.is_sole_source = existing.is_sole_source || r.is_sole_source;
+          if (!existing.matched_ticker && resolvedTicker) {
+            existing.matched_ticker = resolvedTicker;
+          }
+          if (!existing.source_url && r.source_url) {
+            existing.source_url = r.source_url;
+          }
+          if (
+            r.exposure_pct != null &&
+            (existing.exposure_pct == null ||
+              r.exposure_pct > existing.exposure_pct)
+          ) {
+            existing.exposure_pct = r.exposure_pct;
           }
         }
-        return Array.from(map.values());
-      };
+      }
+      return Array.from(map.values());
+    };
 
-      return {
-        upstreamSuppliers: groupByCounterparty(
-          selectedEquitySupplyChain.filter(
-            (s) => s.direction === "upstream_supplier"
-          )
-        ),
-        filingCompetitors: groupByCounterparty(
-          selectedEquitySupplyChain.filter((s) => s.direction === "competitor")
-        ),
-        downstreamCustomers: groupByCounterparty(
-          selectedEquitySupplyChain.filter(
-            (s) => s.direction === "downstream_customer"
-          )
-        ),
-      };
-    }, [selectedEquitySupplyChain]);
+    const suppliers = groupByCounterparty(
+      selectedEquitySupplyChain.filter(
+        (s) => s.direction === "upstream_supplier"
+      )
+    );
+    const competitors = groupByCounterparty(
+      selectedEquitySupplyChain.filter((s) => s.direction === "competitor")
+    );
+    const customers = groupByCounterparty(
+      selectedEquitySupplyChain.filter(
+        (s) => s.direction === "downstream_customer"
+      )
+    );
+
+    const t2Peers: {
+      ticker: string;
+      companyName: string;
+      sharedMaterials: string[];
+      marketCapUsd: number | null;
+    }[] = [];
+
+    if (selectedTicker && scSourceFilter === "all") {
+      const seenTickers = new Set(
+        competitors
+          .map((c) => c.matched_ticker)
+          .filter((t): t is string => Boolean(t))
+      );
+
+      const mySoldT2Ids = new Set(
+        materialLinks
+          .filter((l) => {
+            if (l.ticker !== selectedTicker) return false;
+            if (l.role !== "sells" && l.role !== "makes_captive") return false;
+            return materialById.get(l.material_id)?.tier === "T2";
+          })
+          .map((l) => l.material_id)
+      );
+
+      const peerMats = new Map<string, Set<string>>();
+      for (const l of materialLinks) {
+        if (l.ticker === selectedTicker) continue;
+        if (l.role !== "sells" && l.role !== "makes_captive") continue;
+        if (!mySoldT2Ids.has(l.material_id)) continue;
+        const mName = materialById.get(l.material_id)?.canonical_name;
+        if (!mName) continue;
+        if (!peerMats.has(l.ticker)) peerMats.set(l.ticker, new Set());
+        peerMats.get(l.ticker)!.add(mName);
+      }
+
+      for (const [peerTicker, matSet] of peerMats.entries()) {
+        if (seenTickers.has(peerTicker)) continue;
+        const peerEq = eqByTicker.get(peerTicker);
+        t2Peers.push({
+          ticker: peerTicker,
+          companyName: peerEq?.company_name || peerTicker,
+          sharedMaterials: Array.from(matSet).sort(),
+          marketCapUsd: peerEq?.market_cap_usd ?? null,
+        });
+      }
+
+      t2Peers.sort((a, b) => {
+        const diff = b.sharedMaterials.length - a.sharedMaterials.length;
+        if (diff !== 0) return diff;
+        return (b.marketCapUsd ?? -1) - (a.marketCapUsd ?? -1);
+      });
+    }
+
+    return {
+      upstreamSuppliers: suppliers,
+      filingCompetitors: competitors,
+      sharedT2Peers: t2Peers,
+      downstreamCustomers: customers,
+    };
+  }, [
+    selectedEquitySupplyChain,
+    selectedTicker,
+    equities,
+    materialLinks,
+    materialById,
+    scSourceFilter,
+  ]);
 
   const universePeers = useMemo(() => {
     if (!selectedEquity?.sub_sector) return [];
@@ -1651,12 +1781,12 @@ if (soldOrCaptive.length > 0) {
   };
 
   const handleFilterByCountry = (country: string) => {
-  setCountryFilter(country);
-  setSelectedTicker(null);
-  setHighlightedProductName(null);
-  setSelectedMaterialSlug(null);
-  setActiveTab("screener");
-};
+    setCountryFilter(country);
+    setSelectedTicker(null);
+    setHighlightedProductName(null);
+    setSelectedMaterialSlug(null);
+    setActiveTab("screener");
+  };
 
   const handleOpenMaterialInAtlas = (
     materialNameOrSlug: string,
@@ -1721,6 +1851,7 @@ if (soldOrCaptive.length > 0) {
   const totalValueChainCount =
     upstreamSuppliers.length +
     filingCompetitors.length +
+    sharedT2Peers.length +
     downstreamCustomers.length +
     universePeers.length;
   const totalCommodityCount =
@@ -1801,7 +1932,7 @@ if (soldOrCaptive.length > 0) {
               >
                 <div className="text-xs text-slate-300 flex items-center justify-between gap-2">
                   <span className="font-medium text-sky-300 hover:underline truncate">
-                    • {lp.name} ↗
+                    - {lp.name} ↗
                   </span>
                   {lp.detail && (
                     <span className="text-[10px] font-mono text-slate-400 truncate max-w-[220px]">
@@ -1874,7 +2005,7 @@ if (soldOrCaptive.length > 0) {
                   : "bg-slate-800/80 text-slate-300 hover:bg-slate-800"
               }`}
             >
-             <span>Materials Atlas</span>
+              <span>Materials Atlas</span>
               <span className="px-1.5 py-0.2 rounded bg-slate-900/60 text-[10px] font-mono">
                 {atlasRawMaterials.length +
                   atlasAdvancedMaterials.length +
@@ -2331,28 +2462,34 @@ if (soldOrCaptive.length > 0) {
                               </div>
                             )}
                           </td>
-                         <td className="py-3.5 px-4 text-xs text-slate-300 whitespace-nowrap">
-                          {eq.country ? (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setCountryFilter(countryFilter === eq.country ? "ALL" : eq.country!);
-                              }}
-                              title={
-                                countryFilter === eq.country
-                                  ? `Clear ${eq.country} filter`
-                                  : `Filter by ${eq.country}`
-                              }
+                          <td className="py-3.5 px-4 text-xs text-slate-300 whitespace-nowrap">
+                            {eq.country ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setCountryFilter(
+                                    countryFilter === eq.country
+                                      ? "ALL"
+                                      : eq.country!
+                                  );
+                                }}
+                                title={
+                                  countryFilter === eq.country
+                                    ? `Clear ${eq.country} filter`
+                                    : `Filter by ${eq.country}`
+                                }
                                 className="inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 -mx-1.5 hover:bg-sky-500/15 hover:text-sky-300 transition"
-                            >
-                                <span className="text-sm leading-none">{getCountryFlag(eq.country)}</span>
+                              >
+                                <span className="text-sm leading-none">
+                                  {getCountryFlag(eq.country)}
+                                </span>
                                 <span>{eq.country}</span>
-                            </button>
-                          ) : (
-                            "—"
-                          )}
-                       </td>
+                              </button>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
                           <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-200 whitespace-nowrap">
                             {formatMarketCap(eq.market_cap_usd)}
                           </td>
@@ -3017,20 +3154,17 @@ if (soldOrCaptive.length > 0) {
                         {selectedEquity.sub_sector}
                       </span>
                     )}
-                                        {selectedEquity.country && (
+                    {selectedEquity.country && (
                       <button
                         type="button"
-                        onClick={() => {
-                          setCountryFilter(selectedEquity.country!);
-                          setSelectedTicker(null);
-                          setHighlightedProductName(null);
-                          setSelectedMaterialSlug(null);
-                          setActiveTab("screener");
-                        }}
+                        onClick={() =>
+                          handleFilterByCountry(selectedEquity.country!)
+                        }
                         title={`Filter universe by ${selectedEquity.country}`}
                         className="px-2.5 py-0.5 rounded-full text-xs bg-slate-800/90 text-slate-300 border border-slate-700/70 hover:bg-sky-500/15 hover:text-sky-300 hover:border-sky-500/40 transition"
                       >
-                        {getCountryFlag(selectedEquity.country)} {selectedEquity.country} ↗
+                        {getCountryFlag(selectedEquity.country)}{" "}
+                        {selectedEquity.country} ↗
                       </button>
                     )}
                   </div>
@@ -3303,7 +3437,7 @@ if (soldOrCaptive.length > 0) {
                                 >
                                   {prod.name} ↗
                                 </button>
-                                
+
                                 {prod.downstream.end_demand && (
                                   <>
                                     <span className="text-slate-500 font-mono">
@@ -3418,214 +3552,434 @@ if (soldOrCaptive.length > 0) {
               )}
 
               {/* TAB 2: VALUE CHAIN & PEERS */}
-              {dossierTab === "value_chain" &&
-                (totalValueChainCount === 0 ? (
-                  <p className="text-xs text-slate-500">
-                    No value-chain counterparties or sub-sector peers mapped for this company yet.
-                  </p>
-                ) : (
-                  <div className="space-y-4">
-                    {/* 1. Upstream Suppliers */}
-                    <div className="rounded-xl bg-[#111827] border border-slate-800 p-4 space-y-3">
-                      <div className="text-[11px] font-mono uppercase tracking-wider text-amber-400">
-                        1. Upstream Raw Material Suppliers ({upstreamSuppliers.length})
-                      </div>
-                      {upstreamSuppliers.length === 0 ? (
-                        <p className="text-xs text-slate-500">
-                          None disclosed in parsed filings.
-                        </p>
-                      ) : (
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                          {upstreamSuppliers.map((sup, idx) => (
-                            <div
-                              key={`${sup.counterparty_name}-${idx}`}
-                              className="rounded-lg bg-[#090d16] border border-slate-800/80 p-3 space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                                <span className="text-xs font-semibold text-white">
-                                  {sup.counterparty_name}
-                                </span>
-                                <div className="flex items-center gap-1">
-                                  {sup.is_sole_source && (
-                                    <span className="px-1.5 py-0.2 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[10px] font-mono">
-                                      SOLE SOURCE
-                                    </span>
-                                  )}
-                                  {sup.exposure_pct != null && (
-                                    <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 text-[10px] font-mono">
-                                      {sup.exposure_pct}%
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                              <div className="text-[11px] text-sky-300 font-medium">
-                                Input: {sup.material_or_product}
-                              </div>
-                              {sup.source_quote && (
-                                <p className="text-[11px] text-slate-400 italic leading-snug">
-                                  &ldquo;{sup.source_quote}&rdquo;
-                                  {sup.source_filing_type && (
-                                    <span className="not-italic font-mono text-[10px] text-slate-500 ml-1">
-                                      ({sup.source_filing_type}{" "}
-                                      {sup.source_filing_date})
-                                    </span>
-                                  )}
-                                </p>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* 2. Competitors & Tracked Sub-Sector Peers */}
-                    <div className="rounded-xl bg-[#111827] border border-slate-800 p-4 space-y-3">
-                      <div className="text-[11px] font-mono uppercase tracking-wider text-purple-400">
-                        2. Competitors &amp; Sub-Sector Peers ({filingCompetitors.length} Filing-Disclosed • {universePeers.length} Universe Peers)
-                      </div>
-
-                      {filingCompetitors.length > 0 && (
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                          {filingCompetitors.map((comp, idx) => (
-                            <div
-                              key={`${comp.counterparty_name}-${idx}`}
-                              className="rounded-lg bg-[#090d16] border border-slate-800/80 p-3 space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                                <span className="text-xs font-semibold text-white">
-                                  {comp.counterparty_name}
-                                </span>
-                                <div className="flex items-center gap-1">
-                                  {comp.is_sole_source && (
-                                    <span className="px-1.5 py-0.2 rounded bg-purple-500/15 text-purple-300 border border-purple-500/30 text-[10px] font-mono">
-                                      PRIMARY RIVAL
-                                    </span>
-                                  )}
-                                  {comp.exposure_pct != null && (
-                                    <span className="px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-300 text-[10px] font-mono">
-                                      {comp.exposure_pct}% Share
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                              <div className="text-[11px] text-purple-300 font-medium">
-                                Overlap: {comp.material_or_product}
-                              </div>
-                              {comp.source_quote && (
-                                <p className="text-[11px] text-slate-400 italic leading-snug">
-                                  &ldquo;{comp.source_quote}&rdquo;
-                                  {comp.source_filing_type && (
-                                    <span className="not-italic font-mono text-[10px] text-slate-500 ml-1">
-                                      ({comp.source_filing_type}{" "}
-                                      {comp.source_filing_date})
-                                    </span>
-                                  )}
-                                </p>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {universePeers.length > 0 ? (
-                        <div
-                          className={
-                            filingCompetitors.length > 0
-                              ? "pt-2.5 border-t border-slate-800/70"
-                              : ""
-                          }
-                        >
-                          <div className="text-[10px] font-mono uppercase text-slate-500 mb-2">
-                            Tracked Peers in {selectedEquity.sub_sector} (Click to Inspect):
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {universePeers.map((peer) => (
-                              <button
-                                key={peer.ticker}
-                                onClick={() => {
-                                  setHighlightedProductName(null);
-                                  setSelectedTicker(peer.ticker);
-                                }}
-                                className="px-2.5 py-1 rounded-lg bg-[#090d16] hover:bg-slate-800 border border-slate-700/80 text-xs text-left transition flex items-center gap-1.5"
-                              >
-                                <span className="font-mono font-semibold text-sky-400">
-                                  {peer.ticker}
-                                </span>
-                                <span className="text-slate-300 truncate max-w-[140px]">
-                                  {peer.company_name}
-                                </span>
-                                {peer.market_cap_usd != null && (
-                                  <span className="text-[10px] font-mono text-slate-500">
-                                    ({formatMarketCap(peer.market_cap_usd)})
-                                  </span>
-                                )}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      ) : (
-                        filingCompetitors.length === 0 && (
-                          <p className="text-xs text-slate-500">
-                            No named competitors extracted from filings yet and no other tracked peers in this sub-sector.
-                          </p>
-                        )
-                      )}
-                    </div>
-
-                    {/* 3. Downstream Customers & OEMs */}
-                    <div className="rounded-xl bg-[#111827] border border-slate-800 p-4 space-y-3">
-                      <div className="text-[11px] font-mono uppercase tracking-wider text-emerald-400">
-                        3. Downstream Customers &amp; OEMs ({downstreamCustomers.length})
-                      </div>
-                      {downstreamCustomers.length === 0 ? (
-                        <p className="text-xs text-slate-500">
-                          None disclosed in parsed filings.
-                        </p>
-                      ) : (
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                          {downstreamCustomers.map((cust, idx) => (
-                            <div
-                              key={`${cust.counterparty_name}-${idx}`}
-                              className="rounded-lg bg-[#090d16] border border-slate-800/80 p-3 space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                                <span className="text-xs font-semibold text-white">
-                                  {cust.counterparty_name}
-                                </span>
-                                <div className="flex items-center gap-1">
-                                  {cust.is_sole_source && (
-                                    <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-mono">
-                                      10%+ CONC.
-                                    </span>
-                                  )}
-                                  {cust.exposure_pct != null && (
-                                    <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-mono">
-                                      {cust.exposure_pct}%
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                              <div className="text-[11px] text-sky-300 font-medium">
-                                Product: {cust.material_or_product}
-                              </div>
-                              {cust.source_quote && (
-                                <p className="text-[11px] text-slate-400 italic leading-snug">
-                                  &ldquo;{cust.source_quote}&rdquo;
-                                  {cust.source_filing_type && (
-                                    <span className="not-italic font-mono text-[10px] text-slate-500 ml-1">
-                                      ({cust.source_filing_type}{" "}
-                                      {cust.source_filing_date})
-                                    </span>
-                                  )}
-                                </p>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
+              {dossierTab === "value_chain" && (
+                <div className="space-y-4">
+                  {/* Provenance Filter Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono text-slate-400">
+                      Sorted by provenance: SEC 10-K &rarr; Shared T2 &rarr; Web Grounded
+                    </span>
+                    <div className="inline-flex rounded-lg border border-slate-800 bg-[#090d16] p-0.5 text-[11px] font-mono">
+                      <button
+                        type="button"
+                        onClick={() => setScSourceFilter("all")}
+                        className={`rounded-md px-2.5 py-1 transition ${
+                          scSourceFilter === "all"
+                            ? "bg-sky-500/20 text-sky-300"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        All Sources
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setScSourceFilter("sec_filing")}
+                        className={`rounded-md px-2.5 py-1 transition ${
+                          scSourceFilter === "sec_filing"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        SEC 10-K Only
+                      </button>
                     </div>
                   </div>
-                ))}
+
+                  {totalValueChainCount === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      No value-chain counterparties or peers match this filter yet.
+                    </p>
+                  ) : (
+                    <>
+                      {/* 1. Upstream Suppliers */}
+                      <div className="rounded-xl bg-[#111827] border border-slate-800 p-4 space-y-3">
+                        <div className="text-[11px] font-mono uppercase tracking-wider text-amber-400">
+                          1. Upstream Raw Material Suppliers ({upstreamSuppliers.length})
+                        </div>
+                        {upstreamSuppliers.length === 0 ? (
+                          <p className="text-xs text-slate-500">
+                            None verified under current filter.
+                          </p>
+                        ) : (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                            {upstreamSuppliers.map((sup, idx) => {
+                              const isWeb = sup.source_tier === "web_grounded";
+                              return (
+                                <div
+                                  key={`${sup.counterparty_name}-${idx}`}
+                                  className="rounded-lg bg-[#090d16] border border-slate-800/80 p-3 space-y-1.5"
+                                >
+                                  <div className="flex items-start justify-between gap-1.5 flex-wrap">
+                                    {sup.matched_ticker ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setHighlightedProductName(null);
+                                          setSelectedTicker(sup.matched_ticker!);
+                                        }}
+                                        className="text-left text-xs font-semibold text-sky-400 hover:underline"
+                                      >
+                                        {sup.counterparty_name}{" "}
+                                        <span className="font-mono text-[10px] text-sky-300/80">
+                                          ({sup.matched_ticker})
+                                        </span>
+                                      </button>
+                                    ) : (
+                                      <span className="text-xs font-semibold text-white">
+                                        {sup.counterparty_name}
+                                      </span>
+                                    )}
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      <span
+                                        className={`px-1.5 py-0.2 rounded border text-[9px] font-mono ${
+                                          isWeb
+                                            ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
+                                            : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                        }`}
+                                      >
+                                        {isWeb ? "Web Grounded" : "SEC 10-K"}
+                                      </span>
+                                      {sup.is_sole_source && (
+                                        <span className="px-1.5 py-0.2 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[10px] font-mono">
+                                          SOLE SOURCE
+                                        </span>
+                                      )}
+                                      {sup.exposure_pct != null && (
+                                        <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 text-[10px] font-mono">
+                                          {sup.exposure_pct}%
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="text-[11px] text-sky-300 font-medium">
+                                    Input: {sup.material_or_product}
+                                  </div>
+                                  {sup.source_quote && (
+                                    <p className="text-[11px] text-slate-400 italic leading-snug">
+                                      &ldquo;{sup.source_quote}&rdquo;
+                                    </p>
+                                  )}
+                                  {(sup.source_url || sup.source_filing_type) && (
+                                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[10px] font-mono text-slate-500">
+                                      <span>
+                                        {sup.source_filing_type
+                                          ? `${sup.source_filing_type}${
+                                              sup.source_filing_date
+                                                ? ` (${sup.source_filing_date})`
+                                                : ""
+                                            }`
+                                          : ""}
+                                      </span>
+                                      {sup.source_url && (
+                                        <a
+                                          href={sup.source_url}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="text-sky-400 hover:underline"
+                                        >
+                                          Source ↗
+                                        </a>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 2. Competitors, Shared T2 Peers & Tracked Sub-Sector Peers */}
+                      <div className="rounded-xl bg-[#111827] border border-slate-800 p-4 space-y-3">
+                        <div className="text-[11px] font-mono uppercase tracking-wider text-purple-400">
+                          2. Competitors &amp; Peers ({filingCompetitors.length} Verified • {sharedT2Peers.length} Shared T2 • {universePeers.length} Sub-Sector)
+                        </div>
+
+                        {filingCompetitors.length > 0 && (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                            {filingCompetitors.map((comp, idx) => {
+                              const isWeb = comp.source_tier === "web_grounded";
+                              return (
+                                <div
+                                  key={`${comp.counterparty_name}-${idx}`}
+                                  className="rounded-lg bg-[#090d16] border border-slate-800/80 p-3 space-y-1.5"
+                                >
+                                  <div className="flex items-start justify-between gap-1.5 flex-wrap">
+                                    {comp.matched_ticker ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setHighlightedProductName(null);
+                                          setSelectedTicker(comp.matched_ticker!);
+                                        }}
+                                        className="text-left text-xs font-semibold text-sky-400 hover:underline"
+                                      >
+                                        {comp.counterparty_name}{" "}
+                                        <span className="font-mono text-[10px] text-sky-300/80">
+                                          ({comp.matched_ticker})
+                                        </span>
+                                      </button>
+                                    ) : (
+                                      <span className="text-xs font-semibold text-white">
+                                        {comp.counterparty_name}
+                                      </span>
+                                    )}
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      <span
+                                        className={`px-1.5 py-0.2 rounded border text-[9px] font-mono ${
+                                          isWeb
+                                            ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
+                                            : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                        }`}
+                                      >
+                                        {isWeb ? "Web Grounded" : "SEC 10-K"}
+                                      </span>
+                                      {comp.is_sole_source && (
+                                        <span className="px-1.5 py-0.2 rounded bg-purple-500/15 text-purple-300 border border-purple-500/30 text-[10px] font-mono">
+                                          PRIMARY RIVAL
+                                        </span>
+                                      )}
+                                      {comp.exposure_pct != null && (
+                                        <span className="px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-300 text-[10px] font-mono">
+                                          {comp.exposure_pct}% Share
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="text-[11px] text-purple-300 font-medium">
+                                    Overlap: {comp.material_or_product}
+                                  </div>
+                                  {comp.source_quote && (
+                                    <p className="text-[11px] text-slate-400 italic leading-snug">
+                                      &ldquo;{comp.source_quote}&rdquo;
+                                    </p>
+                                  )}
+                                  {(comp.source_url || comp.source_filing_type) && (
+                                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[10px] font-mono text-slate-500">
+                                      <span>
+                                        {comp.source_filing_type
+                                          ? `${comp.source_filing_type}${
+                                              comp.source_filing_date
+                                                ? ` (${comp.source_filing_date})`
+                                                : ""
+                                            }`
+                                          : ""}
+                                      </span>
+                                      {comp.source_url && (
+                                        <a
+                                          href={comp.source_url}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="text-sky-400 hover:underline"
+                                        >
+                                          Source ↗
+                                        </a>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* Live Shared T2 Product Peers */}
+                        {sharedT2Peers.length > 0 && (
+                          <div
+                            className={
+                              filingCompetitors.length > 0
+                                ? "pt-2.5 border-t border-slate-800/70 space-y-2"
+                                : "space-y-2"
+                            }
+                          >
+                            <div className="text-[10px] font-mono uppercase text-slate-400">
+                              Shared T2 Product Peers (Verified Overlapping Materials):
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                              {sharedT2Peers.map((peer) => (
+                                <button
+                                  key={`t2-${peer.ticker}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setHighlightedProductName(null);
+                                    setSelectedTicker(peer.ticker);
+                                  }}
+                                  className="text-left rounded-lg bg-[#090d16] hover:bg-slate-800/80 border border-slate-800 hover:border-sky-500/40 p-2.5 transition space-y-1"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="truncate">
+                                      <span className="font-mono text-xs font-semibold text-sky-400">
+                                        {peer.ticker}
+                                      </span>{" "}
+                                      <span className="text-xs text-slate-200">
+                                        {peer.companyName}
+                                      </span>
+                                    </div>
+                                    <span className="px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[9px] font-mono shrink-0">
+                                      Shared T2
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-400 truncate">
+                                    {peer.sharedMaterials.slice(0, 3).join(" • ")}
+                                    {peer.sharedMaterials.length > 3
+                                      ? ` +${peer.sharedMaterials.length - 3}`
+                                      : ""}
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Tracked Sub-Sector Universe Peers */}
+                        {universePeers.length > 0 ? (
+                          <div
+                            className={
+                              filingCompetitors.length > 0 ||
+                              sharedT2Peers.length > 0
+                                ? "pt-2.5 border-t border-slate-800/70"
+                                : ""
+                            }
+                          >
+                            <div className="text-[10px] font-mono uppercase text-slate-500 mb-2">
+                              Tracked Peers in {selectedEquity.sub_sector} (Click to Inspect):
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {universePeers.map((peer) => (
+                                <button
+                                  key={peer.ticker}
+                                  onClick={() => {
+                                    setHighlightedProductName(null);
+                                    setSelectedTicker(peer.ticker);
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-[#090d16] hover:bg-slate-800 border border-slate-700/80 text-xs text-left transition flex items-center gap-1.5"
+                                >
+                                  <span className="font-mono font-semibold text-sky-400">
+                                    {peer.ticker}
+                                  </span>
+                                  <span className="text-slate-300 truncate max-w-[140px]">
+                                    {peer.company_name}
+                                  </span>
+                                  {peer.market_cap_usd != null && (
+                                    <span className="text-[10px] font-mono text-slate-500">
+                                      ({formatMarketCap(peer.market_cap_usd)})
+                                    </span>
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ) : (
+                          filingCompetitors.length === 0 &&
+                          sharedT2Peers.length === 0 && (
+                            <p className="text-xs text-slate-500">
+                              No verified competitors or tracked peers in this sub-sector yet.
+                            </p>
+                          )
+                        )}
+                      </div>
+
+                      {/* 3. Downstream Customers & OEMs */}
+                      <div className="rounded-xl bg-[#111827] border border-slate-800 p-4 space-y-3">
+                        <div className="text-[11px] font-mono uppercase tracking-wider text-emerald-400">
+                          3. Downstream Customers &amp; OEMs ({downstreamCustomers.length})
+                        </div>
+                        {downstreamCustomers.length === 0 ? (
+                          <p className="text-xs text-slate-500">
+                            None verified under current filter.
+                          </p>
+                        ) : (
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                            {downstreamCustomers.map((cust, idx) => {
+                              const isWeb = cust.source_tier === "web_grounded";
+                              return (
+                                <div
+                                  key={`${cust.counterparty_name}-${idx}`}
+                                  className="rounded-lg bg-[#090d16] border border-slate-800/80 p-3 space-y-1.5"
+                                >
+                                  <div className="flex items-start justify-between gap-1.5 flex-wrap">
+                                    {cust.matched_ticker ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setHighlightedProductName(null);
+                                          setSelectedTicker(cust.matched_ticker!);
+                                        }}
+                                        className="text-left text-xs font-semibold text-sky-400 hover:underline"
+                                      >
+                                        {cust.counterparty_name}{" "}
+                                        <span className="font-mono text-[10px] text-sky-300/80">
+                                          ({cust.matched_ticker})
+                                        </span>
+                                      </button>
+                                    ) : (
+                                      <span className="text-xs font-semibold text-white">
+                                        {cust.counterparty_name}
+                                      </span>
+                                    )}
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      <span
+                                        className={`px-1.5 py-0.2 rounded border text-[9px] font-mono ${
+                                          isWeb
+                                            ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
+                                            : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                        }`}
+                                      >
+                                        {isWeb ? "Web Grounded" : "SEC 10-K"}
+                                      </span>
+                                      {cust.is_sole_source && (
+                                        <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-mono">
+                                          10%+ CONC.
+                                        </span>
+                                      )}
+                                      {cust.exposure_pct != null && (
+                                        <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-mono">
+                                          {cust.exposure_pct}%
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="text-[11px] text-sky-300 font-medium">
+                                    Product: {cust.material_or_product}
+                                  </div>
+                                  {cust.source_quote && (
+                                    <p className="text-[11px] text-slate-400 italic leading-snug">
+                                      &ldquo;{cust.source_quote}&rdquo;
+                                    </p>
+                                  )}
+                                  {(cust.source_url || cust.source_filing_type) && (
+                                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[10px] font-mono text-slate-500">
+                                      <span>
+                                        {cust.source_filing_type
+                                          ? `${cust.source_filing_type}${
+                                              cust.source_filing_date
+                                                ? ` (${cust.source_filing_date})`
+                                                : ""
+                                            }`
+                                          : ""}
+                                      </span>
+                                      {cust.source_url && (
+                                        <a
+                                          href={cust.source_url}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="text-sky-400 hover:underline"
+                                        >
+                                          Source ↗
+                                        </a>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
 
               {/* TAB 3: COMMODITY EXPOSURE (Separated: Physical Commodities vs. Demand Drivers) */}
               {dossierTab === "commodities" &&
