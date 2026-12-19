@@ -466,6 +466,8 @@ def discover_suppliers_and_competitors(
         return None
 
     search_context, included = _format_snippets(results)
+        if os.environ.get("DEBUG_SNIPPETS"):
+        print(f"[{ticker}] ---- SNIPPETS ----\n{search_context}\n[{ticker}] ---- END ----", flush=True)
     allowed_urls = {r["url"] for r in included}
     ctx_norm = re.sub(r"[^a-z0-9]", "", search_context.lower())
     self_nk = _norm_name(company_name)
