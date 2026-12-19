@@ -29,16 +29,20 @@ RETRY_DAYS = int(os.environ.get("RETRY_DAYS", "30"))
 TARGET_TICKER = (os.environ.get("TARGET_TICKER") or "").strip().upper()
 
 SEARCH_TIMEOUT = 20
-SNIPPET_CHARS = 800          # per-result snippet cap
-SNIPPET_CHAR_BUDGET = 16000  # whole results are dropped, never cut mid-entry
-COMPETITOR_QUERY_PRODUCTS = int(os.environ.get("COMPETITOR_QUERY_PRODUCTS", "4"))
+SNIPPET_CHARS = 800            # per-result snippet cap
+TASK_SNIPPET_BUDGET = int(os.environ.get("TASK_SNIPPET_BUDGET", "6000"))  # per product/input
+MAX_PRODUCTS_PER_TICKER = int(os.environ.get("MAX_PRODUCTS_PER_TICKER", "9"))
+MAX_INPUTS_PER_TICKER = int(os.environ.get("MAX_INPUTS_PER_TICKER", "3"))
+MAX_COUNTERPARTIES_PER_TASK = int(os.environ.get("MAX_COUNTERPARTIES_PER_TASK", "8"))
+LLM_CALL_DELAY = float(os.environ.get("LLM_CALL_DELAY", "3.0"))  # seconds between LLM calls
 
 # Sites that publish templated, modeled or unverified supplier/customer maps.
 # A judgement call: override with BLOCKED_DOMAINS="a.com,b.com" (empty string = block nothing).
 BLOCKED_DOMAINS = [
     d.strip().lower()
     for d in os.environ.get(
-        "BLOCKED_DOMAINS", "makesureiknowit.com,titanstockanalysis.com,wafergraph.com"
+        "BLOCKED_DOMAINS",
+        "makesureiknowit.com,titanstockanalysis.com,wafergraph.com,aimap.space",
     ).split(",")
     if d.strip()
 ]
@@ -65,33 +69,38 @@ client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
 # ---------------------------------------------------------------------------
-# Schema
+# Schemas
 # ---------------------------------------------------------------------------
-class DiscoveredLink(BaseModel):
+class Counterparty(BaseModel):
+    """What the LLM returns for one product line / input."""
     counterparty_name: str = Field(
-        description="Official company name of the competitor or upstream supplier."
-    )
-    direction: str = Field(
-        description="Must be exactly 'upstream_supplier' or 'competitor'."
-    )
-    material_or_product: str = Field(
-        description="Specific T2 product line overlapped (for competitors) or T0/T1 feedstock supplied (for suppliers)."
+        description="Company name as written in the snippets."
     )
     evidence_summary: str = Field(
-        description="1-sentence factual basis from the search results explaining the relationship."
+        description="One factual sentence from the snippets showing why this company qualifies."
     )
     source_url: Optional[str] = Field(
         default=None,
-        description="Best supporting URL copied verbatim from the URL lines in the SEARCH SNIPPETS, or null.",
+        description="Supporting URL copied verbatim from a URL line in the SEARCH SNIPPETS, or null.",
     )
     is_primary: bool = Field(
         default=False,
-        description="True if explicitly described as a top/primary rival or a key supplier.",
+        description="True only if the snippets call it a leading, top or primary player for this item.",
     )
 
 
-class DiscoveryResult(BaseModel):
-    links: List[DiscoveredLink] = Field(default_factory=list)
+class CounterpartyResult(BaseModel):
+    counterparties: List[Counterparty] = Field(default_factory=list)
+
+
+class DiscoveredLink(BaseModel):
+    """Internal record after sanitizing; direction and material come from OUR data, not the LLM."""
+    counterparty_name: str
+    direction: str
+    material_or_product: str
+    evidence_summary: str = ""
+    source_url: Optional[str] = None
+    is_primary: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -104,6 +113,24 @@ def _norm_name(name: str) -> str:
         (name or "").lower(),
     )
     return re.sub(r"[^a-z0-9]", "", cleaned)
+
+
+_SUFFIX_RE = re.compile(
+    r"[\s,]+(?:co\.?,?\s*ltd\.?|ltd\.?|inc\.?|corp\.?|corporation|co\.?|company|"
+    r"limited|plc|ag|se|sa|nv|gmbh|kgaa|llc)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _display_name(name: str) -> str:
+    """Strip trailing legal suffixes so 'Sumitomo Bakelite Co., Ltd.' and 'Sumitomo Bakelite' agree."""
+    out = (name or "").strip()
+    for _ in range(2):
+        stripped = _SUFFIX_RE.sub("", out).strip(" ,.")
+        if len(stripped) < 2:
+            break
+        out = stripped
+    return out[:140]
 
 
 def _is_blocked(url: str) -> bool:
@@ -258,12 +285,14 @@ def record_attempt(conn, ticker: str, links_found: int):
 
 def fetch_company_materials(conn, ticker: str) -> tuple[list[str], list[str], set[str]]:
     with conn.cursor() as cur:
+        # ORDER BY keeps product selection and query wording identical across runs.
         cur.execute(
             """
             SELECT m.canonical_name, m.tier, l.role
             FROM company_material_links l
             JOIN materials m ON m.id = l.material_id
-            WHERE l.ticker = %s;
+            WHERE l.ticker = %s
+            ORDER BY m.canonical_name, l.role;
             """,
             (ticker,),
         )
@@ -363,8 +392,6 @@ def _web_search(queries: list[str], max_per_query: int = 6) -> list[dict]:
             break  # first backend that returns hits wins for this query
         per_query.append(hits_for_q)
 
-    # Round-robin across queries so the snippet budget cannot be consumed by the
-    # first query alone (competitor results must not crowd out supplier results).
     results, seen_urls = [], set()
     depth = max((len(h) for h in per_query), default=0)
     for rank in range(depth):
@@ -380,7 +407,7 @@ def _web_search(queries: list[str], max_per_query: int = 6) -> list[dict]:
 
 
 def _format_snippets(
-    results: list[dict], char_budget: int = SNIPPET_CHAR_BUDGET
+    results: list[dict], char_budget: int = TASK_SNIPPET_BUDGET
 ) -> tuple[str, list[dict]]:
     """Format whole results until the budget is hit. Returns (text, results actually included)."""
     parts, included, used = [], [], 0
@@ -402,11 +429,11 @@ def _format_snippets(
 # ---------------------------------------------------------------------------
 # LLM extraction
 # ---------------------------------------------------------------------------
-def _call_groq_structured(prompt: str) -> Optional[DiscoveryResult]:
+def _call_groq_structured(prompt: str, schema: type[BaseModel]) -> Optional[BaseModel]:
     """Returns None if Groq is unconfigured or every model failed."""
     if not GROQ_API_KEY:
         return None
-    schema_json = json.dumps(DiscoveryResult.model_json_schema())
+    schema_json = json.dumps(schema.model_json_schema())
 
     for model_id in GROQ_MODELS:
         try:
@@ -425,7 +452,7 @@ def _call_groq_structured(prompt: str) -> Optional[DiscoveryResult]:
                             "role": "system",
                             "content": (
                                 "Return ONLY valid JSON matching this schema "
-                                "(each item in `links` must be an object):\n"
+                                "(each item in `counterparties` must be an object):\n"
                                 f"{schema_json}"
                             ),
                         },
@@ -440,7 +467,7 @@ def _call_groq_structured(prompt: str) -> Optional[DiscoveryResult]:
             resp.raise_for_status()
             raw = resp.json()["choices"][0]["message"]["content"] or ""
             raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
-            return DiscoveryResult.model_validate(json.loads(raw))
+            return schema.model_validate(json.loads(raw))
         except Exception as e:
             print(f"Groq error on {model_id}: {e}", flush=True)
             continue
@@ -448,7 +475,7 @@ def _call_groq_structured(prompt: str) -> Optional[DiscoveryResult]:
     return None
 
 
-def _call_gemini_structured(prompt: str) -> Optional[DiscoveryResult]:
+def _call_gemini_structured(prompt: str, schema: type[BaseModel]) -> Optional[BaseModel]:
     """Returns None if Gemini is unconfigured or every model failed."""
     if client is None:
         return None
@@ -459,16 +486,143 @@ def _call_gemini_structured(prompt: str) -> Optional[DiscoveryResult]:
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=DiscoveryResult,
+                    response_schema=schema,
                     temperature=0.0,
                 ),
             )
-            return DiscoveryResult.model_validate(json.loads(resp.text))
+            return schema.model_validate(json.loads(resp.text))
         except Exception as e:
             print(f"Gemini error on {model_name}: {e}", flush=True)
             continue
     print("All Gemini models failed.", flush=True)
     return None
+
+
+def _build_prompt(direction: str, company_name: str, ticker: str, label: str, search_context: str) -> str:
+    if direction == "competitor":
+        task = f"""Identify DIRECT COMPETITORS of {company_name} ({ticker}) in one product line: "{label}".
+    Rules:
+    - Include a company only if the snippets present it as a producer or supplier of {label} (or a direct substitute) in the market.
+    - Use only the snippets below. Do NOT use outside knowledge. Do NOT invent companies or URLs.
+    - Exclude {company_name} itself, and exclude its subsidiaries, divisions and affiliates (for example companies that share its group name).
+    - Exclude customers, equipment or tooling vendors, distributors and market-research firms.
+    - Copy source_url verbatim from a URL line in the snippets.
+    - is_primary is true only if the snippets call the company a leading, top or primary player in {label}.
+    - Return at most {MAX_COUNTERPARTIES_PER_TASK} companies, most prominent first. If the snippets name no qualifying competitor, return an empty list."""
+    else:
+        task = f"""Identify companies that SELL "{label}" TO {company_name} ({ticker}) as an input to its production.
+    Rules:
+    - Include a company only if the snippets say or clearly imply that it supplies {label} (or its direct feedstock) to {company_name}.
+    - Use only the snippets below. Do NOT use outside knowledge. Do NOT invent companies or URLs.
+    - Exclude {company_name} itself, and exclude its subsidiaries, divisions and affiliates.
+    - Exclude equipment, machinery and tooling vendors, customers of {company_name}, and companies named only in a generic list with no statement of what they supply.
+    - Ignore any source that says its supplier or customer lists are modeled, estimated, templated or not individually confirmed for {company_name}.
+    - Copy source_url verbatim from a URL line in the snippets.
+    - is_primary is true only if the snippets call the company a key or primary supplier of {label}.
+    - Return at most {MAX_COUNTERPARTIES_PER_TASK} companies. If the snippets support none, return an empty list."""
+    return f"""
+    {task}
+
+    SEARCH SNIPPETS:
+    {search_context}
+    """
+
+
+def _filter_counterparties(
+    items: list[Counterparty],
+    direction: str,
+    company_name: str,
+    search_context: str,
+    allowed_urls: set[str],
+) -> tuple[list[Counterparty], list[tuple[str, str]]]:
+    ctx_norm = re.sub(r"[^a-z0-9]", "", search_context.lower())
+    ctx_lower = search_context.lower()
+    self_nk = _norm_name(company_name)
+    brand = _norm_name((company_name.strip().split() or [""])[0])  # "Shin-Etsu" -> "shinetsu"
+
+    kept, rejected, seen = [], [], set()
+    for c in items:
+        nk = _norm_name(c.counterparty_name)
+        reason = None
+        if not nk or nk == self_nk:
+            reason = "self/empty"
+        elif len(brand) >= 6 and nk.startswith(brand):
+            reason = "possible affiliate"
+        elif len(nk) >= 3 and nk not in ctx_norm:
+            reason = "name not in snippets"  # likely hallucinated
+        elif direction == "upstream_supplier" and _described_as_affiliate(c.counterparty_name, ctx_lower):
+            reason = "described as subsidiary/affiliate"
+        elif nk in seen:
+            continue  # same company twice in one task: silently collapse
+        if reason:
+            rejected.append((c.counterparty_name, reason))
+            continue
+        seen.add(nk)
+        url = (c.source_url or "").strip()
+        c.source_url = url if url in allowed_urls else None
+        kept.append(c)
+    return kept, rejected
+
+
+def _extract_for_task(
+    ticker: str, company_name: str, direction: str, label: str
+) -> Optional[list[DiscoveredLink]]:
+    """
+    One product line (competitors) or one input (suppliers).
+    Returns a list (possibly empty) if extraction ran, or None if it could not run
+    (no search results, or every LLM provider failed).
+    """
+    if direction == "competitor":
+        query = f"{company_name} competitors {label}"
+    else:
+        query = f"{company_name} {label} supplier"
+
+    results = _web_search([query], max_per_query=6)
+    blocked = [r["url"] for r in results if _is_blocked(r["url"])]
+    if blocked:
+        print(f"[{ticker}] Dropped {len(blocked)} result(s) from blocked domains: {blocked}", flush=True)
+        results = [r for r in results if not _is_blocked(r["url"])]
+    if not results:
+        print(f"[{ticker}] {direction} | {label}: no usable search results.", flush=True)
+        return None
+
+    search_context, included = _format_snippets(results)
+    if os.environ.get("DEBUG_SNIPPETS"):
+        print(f"[{ticker}] ---- SNIPPETS: {direction} | {label} ----", flush=True)
+        for i, r in enumerate(included, 1):
+            print(f"[{i}] {r.get('title', '')} | {r['url']}\n    {(r.get('snippet') or '')[:250]!r}", flush=True)
+        print(f"[{ticker}] ---- END ----", flush=True)
+
+    prompt = _build_prompt(direction, company_name, ticker, label, search_context)
+    res = _call_groq_structured(prompt, CounterpartyResult)
+    if res is None:
+        res = _call_gemini_structured(prompt, CounterpartyResult)
+    time.sleep(LLM_CALL_DELAY)
+    if res is None:
+        print(f"[{ticker}] {direction} | {label}: no LLM provider produced a result.", flush=True)
+        return None
+
+    allowed_urls = {r["url"] for r in included}
+    kept, rejected = _filter_counterparties(
+        res.counterparties, direction, company_name, search_context, allowed_urls
+    )
+    kept = kept[:MAX_COUNTERPARTIES_PER_TASK]
+    print(
+        f"[{ticker}] {direction} | {label}: snippets={len(included)} "
+        f"extracted={len(res.counterparties)} kept={len(kept)} rejected={rejected}",
+        flush=True,
+    )
+    return [
+        DiscoveredLink(
+            counterparty_name=_display_name(c.counterparty_name),
+            direction=direction,
+            material_or_product=label,  # canonical label from OUR database, never the LLM's wording
+            evidence_summary=c.evidence_summary,
+            source_url=c.source_url,
+            is_primary=c.is_primary,
+        )
+        for c in kept
+    ]
 
 
 def discover_suppliers_and_competitors(
@@ -480,117 +634,38 @@ def discover_suppliers_and_competitors(
     self_made: Optional[set[str]] = None,
 ) -> Optional[list[DiscoveredLink]]:
     """
-    Returns a list (possibly empty) when extraction actually ran, or None when it
-    could not run (no search results, or every LLM provider failed). Callers must
-    treat None as "retry later", not as "no relationships exist".
+    Returns a list (possibly empty) if at least one product/input task ran extraction,
+    or None if none could run. Callers must treat None as "retry later", not "no relationships".
     """
-    # Inputs the company itself makes or sells return its own product pages, not
-    # third-party suppliers, and crowd competitor evidence out of the snippet budget.
     self_made = self_made or set()
     external_inputs = [i for i in consumed_inputs if i.strip().lower() not in self_made]
     captive_inputs = [i for i in consumed_inputs if i.strip().lower() in self_made]
     if captive_inputs:
         print(f"[{ticker}] Skipping supplier search for self-produced inputs: {captive_inputs}", flush=True)
 
-    # One short query per product / input: long keyword lists match nothing.
-    queries = [
-        f"{company_name} competitors {p}" for p in sold_t2[:COMPETITOR_QUERY_PRODUCTS]
-    ] or [f"{company_name} competitors {sub_sector}"]
+    tasks: list[tuple[str, str]] = [("competitor", p) for p in sold_t2[:MAX_PRODUCTS_PER_TICKER]]
+    if not tasks:
+        tasks.append(("competitor", sub_sector))
     if external_inputs:
-        queries += [f"{company_name} {i} supplier" for i in external_inputs[:3]]
-    elif not consumed_inputs and os.environ.get("GENERIC_SUPPLIER_QUERY"):
-        queries.append(f"{company_name} raw material suppliers")
+        tasks += [("upstream_supplier", i) for i in external_inputs[:MAX_INPUTS_PER_TICKER]]
     else:
         print(
             f"[{ticker}] No external inputs to search suppliers for "
-            f"(self-made={len(self_made)}); skipping supplier queries.",
+            f"(self-made={len(self_made)}); skipping supplier tasks.",
             flush=True,
         )
 
-    results = _web_search(queries, max_per_query=4)
-    blocked = [r["url"] for r in results if _is_blocked(r["url"])]
-    if blocked:
-        print(f"[{ticker}] Dropped {len(blocked)} result(s) from blocked domains: {blocked}", flush=True)
-        results = [r for r in results if not _is_blocked(r["url"])]
-    if not results:
-        print(f"[{ticker}] No search results; skipping LLM extraction.", flush=True)
-        return None
-
-    search_context, included = _format_snippets(results)
-    if os.environ.get("DEBUG_SNIPPETS"):
-        print(f"[{ticker}] ---- SNIPPETS ----", flush=True)
-        for i, r in enumerate(included, 1):
-            print(f"[{i}] {r.get('title', '')} | {r['url']}\n    {(r.get('snippet') or '')[:250]!r}", flush=True)
-        print(f"[{ticker}] ---- END ----", flush=True)
-    allowed_urls = {r["url"] for r in included}
-    ctx_norm = re.sub(r"[^a-z0-9]", "", search_context.lower())
-    ctx_lower = search_context.lower()
-    self_nk = _norm_name(company_name)
-    first_word = (company_name.strip().split() or [""])[0]
-    brand = _norm_name(first_word)  # e.g. "Shin-Etsu" -> "shinetsu"
-
-    prompt = f"""
-    Extract verified direct competitors ('competitor') and upstream suppliers ('upstream_supplier')
-    for {company_name} ({ticker}) in "{sub_sector}".
-    - Products sold (T2): {', '.join(sold_t2) if sold_t2 else sub_sector}
-    - Key raw inputs consumed: {', '.join(consumed_inputs) if consumed_inputs else 'Specialty feedstocks'}
-
-    Only include companies supported by the search snippets below, and copy exact URLs from them.
-    Do NOT invent companies or URLs. If the snippets do not support any relationship, return an empty list.
-    Direction matters. An 'upstream_supplier' must be a company that SELLS materials TO {company_name}.
-    Do not list customers of {company_name}, or companies that {company_name} supplies.
-    A 'competitor' must sell products that directly overlap {company_name}'s products.
-    If a snippet is ambiguous about direction, omit the company.
-    Do not list subsidiaries, divisions or affiliates of {company_name} (for example companies that
-    share its group name); they are the same corporate group, not rivals or suppliers.
-    An 'upstream_supplier' must sell raw materials, feedstock, intermediates or components that
-    {company_name} consumes in production, and the snippet must say or clearly imply WHAT is supplied.
-    Exclude equipment, machinery and tooling vendors, and any company named only in a generic list.
-    Ignore any source that says its supplier or customer lists are modeled, estimated, templated or
-    not individually confirmed for {company_name}.
-
-    SEARCH SNIPPETS:
-    {search_context}
-    """
-
-    def _sanitize(links: list[DiscoveredLink]) -> list[DiscoveredLink]:
-        out, rejected = [], []
-        for l in links:
-            nk = _norm_name(l.counterparty_name)
-            if not nk or nk == self_nk:
-                rejected.append((l.counterparty_name, "self/empty"))
-                continue
-            if len(brand) >= 6 and nk.startswith(brand):
-                rejected.append((l.counterparty_name, "possible affiliate"))
-                continue
-            if (l.direction or "").strip().lower() == "upstream_supplier" and _described_as_affiliate(
-                l.counterparty_name, ctx_lower
-            ):
-                rejected.append((l.counterparty_name, "described as subsidiary/affiliate"))
-                continue
-            # Name must appear in the retrieved text, otherwise it is likely hallucinated.
-            if len(nk) >= 3 and nk not in ctx_norm:
-                rejected.append((l.counterparty_name, "name not in snippets"))
-                continue
-            if l.source_url and l.source_url.strip() not in allowed_urls:
-                l.source_url = None
-            out.append(l)
-        by_dir: dict[str, int] = {}
-        for l in links:
-            by_dir[l.direction] = by_dir.get(l.direction, 0) + 1
-        print(
-            f"[{ticker}] snippets={len(included)} extracted={len(links)} {by_dir} "
-            f"kept={len(out)} rejected={rejected}",
-            flush=True,
-        )
-        return out
-
-    res = _call_groq_structured(prompt)
-    if res is None:
-        res = _call_gemini_structured(prompt)
-    if res is None:
-        return None
-    return _sanitize(res.links)
+    links: list[DiscoveredLink] = []
+    ran = failed = 0
+    for direction, label in tasks:
+        out = _extract_for_task(ticker, company_name, direction, label)
+        if out is None:
+            failed += 1
+        else:
+            ran += 1
+            links.extend(out)
+    print(f"[{ticker}] tasks: ran={ran} failed={failed} links={len(links)}", flush=True)
+    return links if ran else None
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +680,22 @@ def save_links(
     today_str = date.today().isoformat()
     rows = []
     seen = set()
+
+    # Reuse the name already stored for a counterparty ("Sumitomo Bakelite Co., Ltd." vs
+    # "Sumitomo Bakelite") so reruns update rows instead of inserting near-duplicates.
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT direction, counterparty_name, material_or_product
+            FROM equity_supply_chain
+            WHERE ticker = %s AND source_tier = 'web_grounded';
+            """,
+            (ticker,),
+        )
+        existing = {
+            (d, _norm_name(n), (m or "").strip().lower()): n
+            for d, n, m in cur.fetchall()
+        }
 
     for link in links:
         direction = (link.direction or "").strip().lower()
@@ -624,6 +715,7 @@ def save_links(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
+        cname = existing.get(dedup_key, cname)
 
         rows.append((
             ticker,
