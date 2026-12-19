@@ -787,7 +787,7 @@ export default function DashboardClient({
     return map;
   }, [productProfiles]);
 
-  // Product rollup per company: strictly verified `company_material_links` (no legacy fallback)
+// Product rollup per company: strictly verified `company_material_links` (no legacy fallback)
   const tickerRollupMap = useMemo(() => {
     const matMap = new Map<number, MaterialRecord>();
     for (const m of materials) matMap.set(m.id, m);
@@ -799,7 +799,8 @@ export default function DashboardClient({
       linksByTicker.set(l.ticker, arr);
     }
 
-   for (const eq of equities) {
+    const map: Record<string, RolledUpDrivers> = {};
+    for (const eq of equities) {
       const tLinks = linksByTicker.get(eq.ticker) || [];
       const soldT2 = tLinks.filter((l) => {
         if (l.role !== "sells" && l.role !== "makes_captive") return false;
