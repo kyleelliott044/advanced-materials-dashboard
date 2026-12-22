@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import psycopg
 import yfinance as yf
+from psycopg.types.json import Jsonb
 
 NY = ZoneInfo("America/New_York")
 BENCHMARK = os.getenv("BENCHMARK", "XLB")
@@ -45,7 +46,8 @@ TERM_INV_FLAG_PTS = 6.0       # front minus back ATM IV, and also
 TERM_INV_RATIO = 1.10         # front at least 10% above back
 CORR_GROUP = 0.70             # 120-day return correlation
 ATR_STOP_MULT = 2.5
-BAND_Z = 1.2816                # about a 1-in-10 chance of finishing beyond each side
+GEX_MAX_DTE, GEX_MAX_EXPIRIES = 90, 8
+MIN_WALL_OI = 200             # contracts at a strike before it counts as a level
 SCORE_VERSION = 2             # bump when the formula changes
 MIN_CHAIN_OI = 200
 MAX_ATM_SPREAD = 0.35         # (ask - bid) / mid
@@ -74,10 +76,13 @@ COLUMNS = {
     "hv20_pct": "double precision", "hv60_pct": "double precision",
     "options_status": "text", "expiry_date": "date", "dte": "integer",
     "atm_iv_pct": "double precision", "move_30d_pct": "double precision",
-    "floor_30d": "double precision", "ceiling_30d": "double precision",
+    "floor_strike": "double precision", "floor_strength_pct": "double precision", "ceiling_strike": "double precision", "ceiling_strength_pct": "double precision",
+    "net_gex_m": "double precision", "pos_gex_strike": "double precision",
+    "neg_gex_strike": "double precision", "gamma_flip": "double precision",
+    "gex_profile": "jsonb",
     "put_skew_pts": "double precision", "skew_pctile": "double precision",
     "borrow_fee_pct": "double precision", "put_call_vol_ratio": "double precision",
-    "big_put_oi_strike": "double precision", "big_call_oi_strike": "double precision",
+     
     "unusual_activity": "text", "next_earnings_date": "date",
     "max_position_pct": "double precision", "flag_borrow": "boolean",
     "flag_skew": "boolean", "flag_rich_iv": "boolean",
@@ -224,13 +229,62 @@ def expected_dividend(hist, calendar, today: date, expiry: date) -> float:
     return amount if nxt <= expiry else 0.0
 
 
-def oi_wall(df: pd.DataFrame, lo: float, hi: float) -> Optional[float]:
-    """Largest open-interest strike, only if it actually stands out."""
-    band = df[(df["strike"] >= lo) & (df["strike"] <= hi)]
-    oi = band["openInterest"].fillna(0)
-    if oi.sum() <= 0 or oi.max() < 500 or oi.max() / oi.sum() < 0.20:
-        return None
-    return float(band.loc[oi.idxmax(), "strike"])
+def gex_levels(chains, spot, sigma, rate) -> dict:
+    """Floor, ceiling and gamma exposure from open interest.
+
+    chains is [(dte, calls, puts)]. Signs follow the usual convention (dealers
+    long calls, short puts), which public data cannot confirm. One volatility
+    is used for every strike. Amounts are $ of hedging per 1% share move.
+    """
+    contracts = [(k, dte / 365, side, oi)
+                 for dte, calls, puts in chains
+                 for side, df in ((1, calls), (-1, puts))
+                 for k, oi in zip(df["strike"], df["openInterest"].fillna(0))
+                 if k > 0 and oi > 0]
+    if not contracts:
+        return {}
+
+    def gamma_usd(price, strike, t, oi):
+        vol = sigma * math.sqrt(t)
+        d1 = (math.log(price / strike) + rate * t) / vol + vol / 2
+        return oi * price * math.exp(-d1 * d1 / 2) / (vol * math.sqrt(2 * math.pi))
+        # contract size 100 x a 1% move 0.01 cancels to 1
+
+    gamma, held = {1: {}, -1: {}}, {1: {}, -1: {}}
+    for k, t, side, oi in contracts:
+        gamma[side][k] = gamma[side].get(k, 0) + gamma_usd(spot, k, t, oi)
+        held[side][k] = held[side].get(k, 0) + oi
+
+    def wall(side, inside):
+        band = {k: v for k, v in gamma[side].items() if inside(k)}
+        big = [k for k in band if held[side][k] >= MIN_WALL_OI]
+        if not big:
+            return None, None
+        best = max(big, key=band.get)
+        return float(best), rnd(100 * band[best] / sum(band.values()), 0)
+
+    floor, floor_pct = wall(-1, lambda k: spot * 0.7 <= k < spot)
+    ceiling, ceiling_pct = wall(1, lambda k: spot < k <= spot * 1.3)
+    net = {k: gamma[1].get(k, 0) - gamma[-1].get(k, 0) for k in gamma[1].keys() | gamma[-1].keys()}
+    near = {k: v for k, v in net.items() if abs(k / spot - 1) <= 0.3}
+    pos = max((k for k in near if near[k] > 0), key=near.get, default=None)
+    neg = min((k for k in near if near[k] < 0), key=near.get, default=None)
+
+    # Gamma flip: the share price at which total net exposure changes sign.
+    grid = [spot * (0.7 + i / 100) for i in range(61)]
+    totals = [sum(side * gamma_usd(s, k, t, oi) for k, t, side, oi in contracts) for s in grid]
+    flips = [a + (b - a) * x / (x - y)
+             for a, b, x, y in zip(grid, grid[1:], totals, totals[1:]) if x * y < 0]
+    top = sorted((k for k in net if abs(k / spot - 1) <= 0.2), key=lambda k: -abs(net[k]))[:9]
+    return {
+        "floor_strike": floor, "floor_strength_pct": floor_pct,
+        "ceiling_strike": ceiling, "ceiling_strength_pct": ceiling_pct,
+        "net_gex_m": rnd(sum(net.values()) / 1e6, 3),
+        "pos_gex_strike": None if pos is None else float(pos),
+        "neg_gex_strike": None if neg is None else float(neg),
+        "gamma_flip": rnd(min(flips, key=lambda f: abs(f - spot))) if flips else None,
+        "gex_profile": [[float(k), round(float(net[k]) / 1e6, 3)] for k in sorted(top) if round(float(net[k]) / 1e6, 3)],
+    }
 
 
 def unusual_activity(calls, puts) -> Optional[str]:
@@ -309,6 +363,18 @@ def options_snapshot(tk, hist, calendar, spot, rate, today) -> dict:
                 term_slope = (iv - back_iv) * 100
                 break
 
+        gex = {}
+        wanted = [(e, (d - today).days) for e, d in sorted(dated, key=lambda x: x[1])
+                  if 1 <= (d - today).days <= GEX_MAX_DTE][:GEX_MAX_EXPIRIES]
+        try:  # all expiries or none: a partial total would mislead
+            chains = []
+            for e, days_left in wanted:
+                ch = chain if e == exp_str else with_retry(lambda: tk.option_chain(e))
+                chains.append((days_left, ch.calls, ch.puts))
+            gex = gex_levels(chains, spot, iv, rate)
+        except Exception as exc:
+            print(f"[WARN] gamma exposure: {exc}")
+
         call_vol = calls["volume"].fillna(0).sum()
         put_vol = puts["volume"].fillna(0).sum()
         return {
@@ -317,8 +383,7 @@ def options_snapshot(tk, hist, calendar, spot, rate, today) -> dict:
             "borrow_fee_pct": rnd(fee), "iv_term_slope": rnd(term_slope),
             "put_call_vol_ratio": rnd(put_vol / call_vol)
             if call_vol > 0 and call_vol + put_vol >= 200 else None,
-            "big_put_oi_strike": oi_wall(puts, spot * 0.75, spot),
-            "big_call_oi_strike": oi_wall(calls, spot, spot * 1.25),
+            **gex,
             "unusual_activity": unusual_activity(calls, puts),
         }
     return {"options_status": "thin"}
@@ -461,12 +526,6 @@ def classify(rows: list, history: dict) -> None:
         if sigma > 0:
             move = sigma * math.sqrt(TARGET_DTE / 365)
             r["move_30d_pct"] = rnd(move)
-            # Lognormal 10th/90th percentiles. The floor also uses the dearer
-            # out-of-the-money put volatility when options show one.
-            down = max(sigma, (iv or 0) + (r["put_skew_pts"] or 0))
-            scale = BAND_Z * math.sqrt(TARGET_DTE / 365) / 100
-            r["floor_30d"] = rnd(r["spot"] * math.exp(-down * scale))
-            r["ceiling_30d"] = rnd(r["spot"] * math.exp(sigma * scale))
             r["max_position_pct"] = rnd(min(MAX_POSITION_PCT, RISK_BUDGET_PCT / move * 100), 1)
 
         vs200, rs = r["pct_vs_200d"], r["rel_strength_pct"]
@@ -553,6 +612,8 @@ def save(conn, rows: list) -> None:
     """Upsert only. A failed run can never erase earlier results."""
     names = list(COLUMNS)
     updates = ", ".join(f"{n} = EXCLUDED.{n}" for n in names + ["scanned_at"])
+    rows = [{**r, "gex_profile": None if r["gex_profile"] is None else Jsonb(r["gex_profile"])}
+            for r in rows]
     sql = (
         f"INSERT INTO {TABLE} AS t ({', '.join(names)}, scanned_at) "
         f"VALUES ({', '.join(f'%({n})s' for n in names)}, now()) "
@@ -613,11 +674,11 @@ def scan(conn, dry_run: bool) -> int:
     path = f"shortlist_{datetime.now(NY):%Y-%m-%d_%H%M}.csv"
     df.to_csv(path, index=False)
 
-    print(f"\n{'TICKER':<7}{'STANCE':<15}{'SCORE':>6}{'PRICE':>9}{'vs SECT':>9}{'30d ±':>7}{'FLOOR':>9}{'CEILING':>9}{'MAX POS':>9}{'STOP REF':>10}  WHY")
+    print(f"\n{'TICKER':<7}{'STANCE':<15}{'SCORE':>6}{'PRICE':>9}{'vs SECT':>9}{'30d ±':>7}{'FLOOR':>9}{'CEILING':>9}{'GEX $M':>9}{'MAX POS':>9}{'STOP REF':>10}  WHY")
     for r in df.astype(object).where(df.notna(), None).to_dict("records"):
         num = lambda v, f: "-" if v is None else format(v, f)
         print(f"{r['ticker']:<7}{r['stance']:<15}{num(r['score'], '.0f'):>6}{r['spot']:>9.2f}"
-              f"{num(r['rel_strength_pct'], '+.0f'):>8}%{num(r['move_30d_pct'], '.0f'):>6}%{num(r['floor_30d'], '.2f'):>9}{num(r['ceiling_30d'], '.2f'):>9}"
+              f"{num(r['rel_strength_pct'], '+.0f'):>8}%{num(r['move_30d_pct'], '.0f'):>6}%{num(r['floor_strike'], 'g'):>9}{num(r['ceiling_strike'], 'g'):>9}{num(r['net_gex_m'], '+.2f'):>9}"
               f"{num(r['max_position_pct'], '.1f'):>8}%{num(r['stop_ref'], '.2f'):>10}  {r['reasons']}")
 
     coverage = len(rows) / len(universe)
@@ -637,10 +698,10 @@ def evaluate(conn, hold: int = 21) -> int:
     ensure_table(conn)  # older tables lack the newer columns
     recs = conn.execute(
         f"SELECT ticker, as_of, stance, flag_borrow, flag_skew, flag_rich_iv, "
-        f"flag_term, CASE WHEN score_version = {SCORE_VERSION} THEN score END, spot, floor_30d, ceiling_30d "
+        f"flag_term, CASE WHEN score_version = {SCORE_VERSION} THEN score END, spot, floor_strike, ceiling_strike, move_30d_pct "
         f"FROM {TABLE} ORDER BY ticker, as_of").fetchall()
     df = pd.DataFrame(recs, columns=["ticker", "as_of", "stance", "borrow", "skew", "rich_iv", "term", "score",
-                 "spot", "floor", "ceiling"])
+                 "spot", "floor", "ceiling", "move"])
     if df.empty:
         print("No history yet.")
         return 0
@@ -663,11 +724,14 @@ def evaluate(conn, hold: int = 21) -> int:
             start, end = closes.index[i], closes.index[i + hold]
             excess = (closes.iloc[i + hold] / closes.iloc[i]) - (bench.asof(end) / bench.asof(start))
             result = {**rec, "excess_pct": excess * 100}
-            if pd.notna(rec["floor"]) and pd.notna(rec["ceiling"]):
+            if pd.notna(rec["floor"]) and pd.notna(rec["ceiling"]) and rec["move"] > 0:
                 # Ratios, so later splits and dividend adjustments cancel out.
                 path = closes.iloc[i:i + hold] / closes.iloc[i - 1]  # 21 sessions after as_of
                 low, high = rec["floor"] / rec["spot"], rec["ceiling"] / rec["spot"]
-                result.update(end_below=path.iloc[-1] < low, end_above=path.iloc[-1] > high,
+                # Odds for any level this far away, given the stock's volatility.
+                cdf = lambda x: 0.5 * (1 + math.erf(x / (rec["move"] / 100) / math.sqrt(2)))
+                result.update(odds_below=cdf(math.log(low)), odds_above=1 - cdf(math.log(high)),
+                              end_below=path.iloc[-1] < low, end_above=path.iloc[-1] > high,
                               touch_below=path.min() < low, touch_above=path.max() > high)
             results.append(result)
     if not results:
@@ -697,11 +761,13 @@ def evaluate(conn, hold: int = 21) -> int:
         print(summary(out.groupby(flag)["excess_pct"]).to_string())
     if "end_below" in out:
         band = out.dropna(subset=["end_below"])
-        print(f"\nfloor and ceiling, {len(band)} reading(s); finishing beyond each should be near 10%")
+        print(f"\nfloor and ceiling, {len(band)} reading(s); useful levels get beaten less often than distance implies")
         for name, col in (("finished below floor", "end_below"), ("finished above ceiling", "end_above"),
                           ("closed below floor at any point", "touch_below"),
                           ("closed above ceiling at any point", "touch_above")):
             print(f"  {name:<34}{band[col].astype(float).mean() * 100:5.1f}%")
+        for side in ("below", "above"):
+            print(f"  distance alone implies finishing {side}: {band[f'odds_{side}'].mean() * 100:.1f}%")
     print("\nStocks in one sector move together, so n overstates the evidence. "
           "Treat under 12 months as anecdote.")
     return 0
