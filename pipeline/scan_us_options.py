@@ -45,6 +45,7 @@ TERM_INV_FLAG_PTS = 6.0       # front minus back ATM IV, and also
 TERM_INV_RATIO = 1.10         # front at least 10% above back
 CORR_GROUP = 0.70             # 120-day return correlation
 ATR_STOP_MULT = 2.5
+BAND_Z = 1.2816                # about a 1-in-10 chance of finishing beyond each side
 SCORE_VERSION = 2             # bump when the formula changes
 MIN_CHAIN_OI = 200
 MAX_ATM_SPREAD = 0.35         # (ask - bid) / mid
@@ -73,7 +74,7 @@ COLUMNS = {
     "hv20_pct": "double precision", "hv60_pct": "double precision",
     "options_status": "text", "expiry_date": "date", "dte": "integer",
     "atm_iv_pct": "double precision", "move_30d_pct": "double precision",
-    "range_low_30d": "double precision", "range_high_30d": "double precision",
+    "floor_30d": "double precision", "ceiling_30d": "double precision",
     "put_skew_pts": "double precision", "skew_pctile": "double precision",
     "borrow_fee_pct": "double precision", "put_call_vol_ratio": "double precision",
     "big_put_oi_strike": "double precision", "big_call_oi_strike": "double precision",
@@ -460,8 +461,12 @@ def classify(rows: list, history: dict) -> None:
         if sigma > 0:
             move = sigma * math.sqrt(TARGET_DTE / 365)
             r["move_30d_pct"] = rnd(move)
-            r["range_low_30d"] = rnd(max(0, r["spot"] * (1 - move / 100)))
-            r["range_high_30d"] = rnd(r["spot"] * (1 + move / 100))
+            # Lognormal 10th/90th percentiles. The floor also uses the dearer
+            # out-of-the-money put volatility when options show one.
+            down = max(sigma, (iv or 0) + (r["put_skew_pts"] or 0))
+            scale = BAND_Z * math.sqrt(TARGET_DTE / 365) / 100
+            r["floor_30d"] = rnd(r["spot"] * math.exp(-down * scale))
+            r["ceiling_30d"] = rnd(r["spot"] * math.exp(sigma * scale))
             r["max_position_pct"] = rnd(min(MAX_POSITION_PCT, RISK_BUDGET_PCT / move * 100), 1)
 
         vs200, rs = r["pct_vs_200d"], r["rel_strength_pct"]
@@ -608,11 +613,11 @@ def scan(conn, dry_run: bool) -> int:
     path = f"shortlist_{datetime.now(NY):%Y-%m-%d_%H%M}.csv"
     df.to_csv(path, index=False)
 
-    print(f"\n{'TICKER':<7}{'STANCE':<15}{'SCORE':>6}{'PRICE':>9}{'vs SECT':>9}{'30d ±':>7}{'MAX POS':>9}{'STOP REF':>10}  WHY")
+    print(f"\n{'TICKER':<7}{'STANCE':<15}{'SCORE':>6}{'PRICE':>9}{'vs SECT':>9}{'30d ±':>7}{'FLOOR':>9}{'CEILING':>9}{'MAX POS':>9}{'STOP REF':>10}  WHY")
     for r in df.astype(object).where(df.notna(), None).to_dict("records"):
         num = lambda v, f: "-" if v is None else format(v, f)
         print(f"{r['ticker']:<7}{r['stance']:<15}{num(r['score'], '.0f'):>6}{r['spot']:>9.2f}"
-              f"{num(r['rel_strength_pct'], '+.0f'):>8}%{num(r['move_30d_pct'], '.0f'):>6}%"
+              f"{num(r['rel_strength_pct'], '+.0f'):>8}%{num(r['move_30d_pct'], '.0f'):>6}%{num(r['floor_30d'], '.2f'):>9}{num(r['ceiling_30d'], '.2f'):>9}"
               f"{num(r['max_position_pct'], '.1f'):>8}%{num(r['stop_ref'], '.2f'):>10}  {r['reasons']}")
 
     coverage = len(rows) / len(universe)
@@ -632,9 +637,10 @@ def evaluate(conn, hold: int = 21) -> int:
     ensure_table(conn)  # older tables lack the newer columns
     recs = conn.execute(
         f"SELECT ticker, as_of, stance, flag_borrow, flag_skew, flag_rich_iv, "
-        f"flag_term, CASE WHEN score_version = {SCORE_VERSION} THEN score END "
+        f"flag_term, CASE WHEN score_version = {SCORE_VERSION} THEN score END, spot, floor_30d, ceiling_30d "
         f"FROM {TABLE} ORDER BY ticker, as_of").fetchall()
-    df = pd.DataFrame(recs, columns=["ticker", "as_of", "stance", "borrow", "skew", "rich_iv", "term", "score"])
+    df = pd.DataFrame(recs, columns=["ticker", "as_of", "stance", "borrow", "skew", "rich_iv", "term", "score",
+                 "spot", "floor", "ceiling"])
     if df.empty:
         print("No history yet.")
         return 0
@@ -656,7 +662,14 @@ def evaluate(conn, hold: int = 21) -> int:
                 continue
             start, end = closes.index[i], closes.index[i + hold]
             excess = (closes.iloc[i + hold] / closes.iloc[i]) - (bench.asof(end) / bench.asof(start))
-            results.append({**rec, "excess_pct": excess * 100})
+            result = {**rec, "excess_pct": excess * 100}
+            if pd.notna(rec["floor"]) and pd.notna(rec["ceiling"]):
+                # Ratios, so later splits and dividend adjustments cancel out.
+                path = closes.iloc[i:i + hold] / closes.iloc[i - 1]  # 21 sessions after as_of
+                low, high = rec["floor"] / rec["spot"], rec["ceiling"] / rec["spot"]
+                result.update(end_below=path.iloc[-1] < low, end_above=path.iloc[-1] > high,
+                              touch_below=path.min() < low, touch_above=path.max() > high)
+            results.append(result)
     if not results:
         print(f"No reading is {hold} trading days old yet.")
         return 0
@@ -682,6 +695,13 @@ def evaluate(conn, hold: int = 21) -> int:
     for flag in ("borrow", "skew", "rich_iv", "term"):
         print(f"\nflag: {flag}")
         print(summary(out.groupby(flag)["excess_pct"]).to_string())
+    if "end_below" in out:
+        band = out.dropna(subset=["end_below"])
+        print(f"\nfloor and ceiling, {len(band)} reading(s); finishing beyond each should be near 10%")
+        for name, col in (("finished below floor", "end_below"), ("finished above ceiling", "end_above"),
+                          ("closed below floor at any point", "touch_below"),
+                          ("closed above ceiling at any point", "touch_above")):
+            print(f"  {name:<34}{band[col].astype(float).mean() * 100:5.1f}%")
     print("\nStocks in one sector move together, so n overstates the evidence. "
           "Treat under 12 months as anecdote.")
     return 0
