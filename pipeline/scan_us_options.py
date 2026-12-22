@@ -1,25 +1,76 @@
+"""US advanced-materials stock screener with an options-market risk overlay.
+
+For someone who buys SHARES. Price trend decides what is worth researching.
+Options prices can only hold a name back (borrow cost, downside-protection
+price, unexplained volatility) and size the position. No output is a buy signal.
+
+    python us_materials_scanner.py              # scan, store, write CSV
+    python us_materials_scanner.py --dry-run    # scan and CSV, no DB writes
+    python us_materials_scanner.py evaluate     # did the labels work?
+
+Best run on trading days around 15:30 New York time: free option quotes are
+unusable when the market is closed.
+
+Env: DATABASE_URL (required), BENCHMARK=XLB, RISK_BUDGET_PCT=1.0,
+MAX_POSITION_PCT=10
+Assumes a symbol with no exchange prefix is a US listing.
+"""
+import argparse
 import math
 import os
+import re
+import sys
 import time
-from datetime import date, datetime
-from typing import List, Optional
+from datetime import date, datetime, timedelta
+from statistics import median
+from typing import Optional
+from zoneinfo import ZoneInfo
 
-import numpy as np
 import pandas as pd
 import psycopg
-import requests
 import yfinance as yf
 
+NY = ZoneInfo("America/New_York")
+BENCHMARK = os.getenv("BENCHMARK", "XLB")
+RISK_BUDGET_PCT = float(os.getenv("RISK_BUDGET_PCT", "1.0"))
+MAX_POSITION_PCT = float(os.getenv("MAX_POSITION_PCT", "10"))
 
-def clean_us_ticker(raw_ticker: str) -> Optional[str]:
-    t = raw_ticker.strip().upper()
-    if ":" in t:
-        t = t.split(":")[-1].strip()
-    if "." in t or not t.isalpha():
-        return None
-    return t
+# Judgment calls, not fitted values. Revisit them with `evaluate`.
+MIN_DTE, MAX_DTE, TARGET_DTE = 10, 60, 30
+MIN_CHAIN_OI = 200
+MAX_ATM_SPREAD = 0.35         # (ask - bid) / mid
+MAX_FEE_SPREAD = 0.15         # borrow estimate needs tighter quotes
+BORROW_FLAG_PCT = 8.0         # median of >= 3 readings
+BORROW_EXTREME_PCT = 25.0     # a single reading is enough
+SKEW_FLAG_PCTILE = 80
+SKEW_FLAG_MIN_PTS = 5.0
+RICH_IV_RATIO = 1.35
+EARNINGS_WAIT_DAYS = 14
+
+STANCE_ORDER = ["CANDIDATE", "PRICE_ONLY", "WAIT_EARNINGS", "WATCH",
+                "CAUTION", "TOO_NEW", "AVOID_TREND"]
+
+TABLE = "equity_option_overlay"
+COLUMNS = {
+    "ticker": "text", "as_of": "date", "company_name": "text",
+    "sub_sector": "text", "key_materials": "text", "stance": "text",
+    "reasons": "text", "spot": "double precision",
+    "pct_vs_50d": "double precision", "pct_vs_200d": "double precision",
+    "pct_off_52w_high": "double precision", "rel_strength_pct": "double precision",
+    "hv20_pct": "double precision", "hv60_pct": "double precision",
+    "options_status": "text", "expiry_date": "date", "dte": "integer",
+    "atm_iv_pct": "double precision", "move_30d_pct": "double precision",
+    "range_low_30d": "double precision", "range_high_30d": "double precision",
+    "put_skew_pts": "double precision", "skew_pctile": "double precision",
+    "borrow_fee_pct": "double precision", "put_call_vol_ratio": "double precision",
+    "big_put_oi_strike": "double precision", "big_call_oi_strike": "double precision",
+    "unusual_activity": "text", "next_earnings_date": "date",
+    "max_position_pct": "double precision", "flag_borrow": "boolean",
+    "flag_skew": "boolean", "flag_rich_iv": "boolean",
+}
 
 
+# ---------------------------------------------------------------- helpers
 def safe_float(val, default: float = 0.0) -> float:
     try:
         f = float(val)
@@ -28,492 +79,499 @@ def safe_float(val, default: float = 0.0) -> float:
         return default
 
 
-def safe_opt_float(val, digits: int = 2) -> Optional[float]:
-    try:
-        f = float(val)
-        return round(f, digits) if math.isfinite(f) else None
-    except (TypeError, ValueError):
+def rnd(val, digits: int = 2) -> Optional[float]:
+    return None if val is None or not math.isfinite(val) else round(float(val), digits)
+
+
+def clean_us_ticker(raw: str) -> Optional[str]:
+    """Return the Yahoo symbol, or None for anything not clearly US."""
+    t = raw.strip().upper()
+    if ":" in t:
+        prefix, t = (part.strip() for part in t.rsplit(":", 1))
+        if prefix.replace(" ", "") not in {
+            "NYSE", "NASDAQ", "NYSEAMERICAN", "AMEX", "NYSEARCA", "BATS", "CBOE"
+        }:
+            return None  # e.g. ASX:LYC must not become US symbol LYC
+    if not re.fullmatch(r"[A-Z]{1,5}([.\-][AB])?", t):
         return None
+    return t.replace(".", "-")  # class shares: MOG.A -> MOG-A
 
 
-def ensure_schema_columns(conn):
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            ALTER TABLE us_options_signals
-              ADD COLUMN IF NOT EXISTS sub_sector TEXT,
-              ADD COLUMN IF NOT EXISTS key_materials TEXT,
-              ADD COLUMN IF NOT EXISTS pct_vs_50d NUMERIC,
-              ADD COLUMN IF NOT EXISTS pct_off_52w_high NUMERIC,
-              ADD COLUMN IF NOT EXISTS put_floor_strike NUMERIC,
-              ADD COLUMN IF NOT EXISTS put_floor_oi INTEGER,
-              ADD COLUMN IF NOT EXISTS call_ceiling_strike NUMERIC,
-              ADD COLUMN IF NOT EXISTS call_ceiling_oi INTEGER,
-              ADD COLUMN IF NOT EXISTS implied_low NUMERIC,
-              ADD COLUMN IF NOT EXISTS implied_high NUMERIC,
-              ADD COLUMN IF NOT EXISTS next_earnings_date DATE,
-              ADD COLUMN IF NOT EXISTS earnings_before_expiry BOOLEAN DEFAULT FALSE;
-            """
-        )
+def with_retry(fn, tries: int = 3):
+    for attempt in range(tries):
+        try:
+            return fn()
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            time.sleep(2 ** (attempt + 1))
 
 
-def get_us_advanced_materials_universe(conn) -> List[tuple]:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT
-              e.ticker,
-              e.company_name,
-              COALESCE(e.sub_sector, 'Advanced Materials') AS sub_sector,
-              COALESCE(
-                STRING_AGG(DISTINCT m.canonical_name, ', ' ORDER BY m.canonical_name)
-                  FILTER (WHERE m.tier = 'T2'),
-                e.sub_sector,
-                'Advanced Materials'
-              ) AS key_materials
-            FROM equities_universe e
-            LEFT JOIN company_material_links cml
-              ON cml.ticker = e.ticker AND cml.role = 'sells'
-            LEFT JOIN materials m
-              ON m.id = cml.material_id
-            WHERE e.ticker !~ '\\.'
-            GROUP BY e.ticker, e.company_name, e.sub_sector, e.market_cap_usd
-            ORDER BY e.market_cap_usd DESC NULLS LAST, e.ticker ASC;
-            """
-        )
-        return cur.fetchall()
+def daily_history(symbol: str, period: str = "2y") -> pd.DataFrame:
+    def fetch():
+        h = yf.Ticker(symbol).history(period=period, interval="1d")
+        if h.empty:
+            raise RuntimeError("empty price history (delisted or rate limited)")
+        h = h.dropna(subset=["Close"])
+        h.index = pd.DatetimeIndex(h.index.date)
+        return h
+
+    return with_retry(fetch)
 
 
-def build_yf_session():
+def risk_free_rate() -> float:
     try:
-        from curl_cffi import requests as cffi_requests
-        return cffi_requests.Session(impersonate="chrome")
+        r = safe_float(daily_history("^IRX", "5d")["Close"].iloc[-1]) / 100
+        if 0 < r < 0.15:
+            return r
     except Exception:
-        s = requests.Session()
-        s.headers.update(
-            {
-                "User-Agent": (
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                )
-            }
-        )
-        return s
+        pass
+    print("[WARN] T-bill yield unavailable; using 3.5%")
+    return 0.035
 
 
-def get_next_earnings_date(tk: yf.Ticker, today: date) -> Optional[date]:
-    try:
-        cal = tk.get_calendar()
-        if not cal:
-            return None
-        raw_dates = None
-        if isinstance(cal, dict):
-            raw_dates = cal.get("Earnings Date")
-        elif isinstance(cal, pd.DataFrame) and "Earnings Date" in cal.index:
-            raw_dates = cal.loc["Earnings Date"].tolist()
+def market_is_open() -> bool:
+    now = datetime.now(NY)
+    return now.weekday() < 5 and 9 * 60 + 45 <= now.hour * 60 + now.minute <= 16 * 60
 
-        if not raw_dates:
-            return None
-        if not isinstance(raw_dates, (list, tuple)):
-            raw_dates = [raw_dates]
 
-        upcoming: List[date] = []
-        for item in raw_dates:
-            dt: Optional[date] = None
-            if isinstance(item, datetime):
-                dt = item.date()
-            elif isinstance(item, date):
-                dt = item
-            elif isinstance(item, pd.Timestamp):
-                dt = item.date()
-            elif isinstance(item, str):
-                try:
-                    dt = datetime.strptime(item[:10], "%Y-%m-%d").date()
-                except ValueError:
-                    dt = None
-            if dt and dt >= today:
-                upcoming.append(dt)
-        return min(upcoming) if upcoming else None
-    except Exception:
+# ---------------------------------------------------------------- option math
+def black76(fwd, strike, t, r, sigma, is_call) -> float:
+    vol = sigma * math.sqrt(t)
+    d1 = math.log(fwd / strike) / vol + vol / 2
+    d2 = d1 - vol
+    cdf = lambda x: 0.5 * (1 + math.erf(x / math.sqrt(2)))
+    if is_call:
+        return math.exp(-r * t) * (fwd * cdf(d1) - strike * cdf(d2))
+    return math.exp(-r * t) * (strike * cdf(-d2) - fwd * cdf(-d1))
+
+
+def implied_vol(price, fwd, strike, t, r, is_call) -> Optional[float]:
+    """Solved from the bid/ask mid; Yahoo's own IV field is unreliable."""
+    lo, hi = 0.01, 5.0
+    if not black76(fwd, strike, t, r, lo, is_call) <= price <= black76(fwd, strike, t, r, hi, is_call):
         return None
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if black76(fwd, strike, t, r, mid, is_call) > price:
+            hi = mid
+        else:
+            lo = mid
+    return (lo + hi) / 2
 
 
-def analyze_ticker_equity_positioning(
-    ticker: str,
-    company_name: str,
-    sub_sector: str,
-    key_materials: str,
-    session,
-    stats: dict,
-) -> Optional[dict]:
-    tk = yf.Ticker(ticker, session=session)
-    hist = tk.history(period="1y", interval="1d")
-    closes = (
-        hist["Close"].dropna()
-        if not hist.empty and "Close" in hist
-        else pd.Series(dtype=float)
-    )
-    if len(closes) < 20:
-        stats["history_empty"] += 1
+def quotes_by_strike(df: pd.DataFrame) -> dict:
+    """{strike: (mid, relative_spread, open_interest)} for two-sided quotes only."""
+    out = {}
+    for row in df.to_dict("records"):
+        bid, ask = safe_float(row.get("bid")), safe_float(row.get("ask"))
+        mid = (bid + ask) / 2
+        if bid > 0 and ask >= bid and mid >= 0.10:
+            out[safe_float(row["strike"])] = (
+                mid, (ask - bid) / mid, safe_float(row.get("openInterest")))
+    return out
+
+
+def expected_dividend(hist, calendar, today: date, expiry: date) -> float:
+    """Dividend likely to go ex before expiry (announced, else by past cadence)."""
+    if "Dividends" not in hist:
+        return 0.0
+    divs = hist["Dividends"][hist["Dividends"] > 0]
+    if divs.empty:
+        return 0.0
+    amount, dates = float(divs.iloc[-1]), [d.date() for d in divs.index]
+    announced = calendar.get("Ex-Dividend Date")
+    if isinstance(announced, date) and today < announced <= expiry:
+        return amount
+    if len(dates) < 2 or (today - dates[-1]).days > 400:
+        return 0.0
+    gap = timedelta(days=max(25, int(median((b - a).days for a, b in zip(dates, dates[1:])))))
+    nxt = dates[-1] + gap
+    while nxt <= today - timedelta(days=10):  # tolerate a slightly late ex-date
+        nxt += gap
+    return amount if nxt <= expiry else 0.0
+
+
+def oi_wall(df: pd.DataFrame, lo: float, hi: float) -> Optional[float]:
+    """Largest open-interest strike, only if it actually stands out."""
+    band = df[(df["strike"] >= lo) & (df["strike"] <= hi)]
+    oi = band["openInterest"].fillna(0)
+    if oi.sum() <= 0 or oi.max() < 500 or oi.max() / oi.sum() < 0.20:
         return None
+    return float(band.loc[oi.idxmax(), "strike"])
 
-    spot = safe_float(closes.iloc[-1], 0.0)
-    if spot <= 0:
-        stats["history_empty"] += 1
-        return None
 
-    # 1. Equity Trend Context (vs 50D SMA & 52W High)
-    sma50 = safe_float(closes.tail(50).mean(), 0.0) if len(closes) >= 20 else 0.0
-    pct_vs_50d = safe_opt_float(((spot / sma50) - 1.0) * 100.0, 2) if sma50 > 0 else None
+def unusual_activity(calls, puts) -> Optional[str]:
+    """Large, new-looking volume. Buyer vs seller is unknowable from this data."""
+    best = None
+    for side, df in (("call", calls), ("put", puts)):
+        for row in df.to_dict("records"):
+            vol, oi = safe_float(row.get("volume")), safe_float(row.get("openInterest"))
+            price = (safe_float(row.get("bid")) + safe_float(row.get("ask"))) / 2
+            premium = vol * price * 100
+            if vol >= 500 and vol >= 3 * max(oi, 1) and premium >= 250_000:
+                if best is None or premium > best[0]:
+                    best = (premium, f"heavy ${row['strike']:g} {side} trading "
+                                     f"({vol:,.0f} vs {oi:,.0f} OI, ~${premium / 1e6:.1f}M): check news")
+    return best[1] if best else None
 
-    high_52w = safe_float(closes.max(), 0.0)
-    pct_off_52w_high = safe_opt_float(((spot / high_52w) - 1.0) * 100.0, 2) if high_52w > 0 else None
 
-    log_rets = np.log(closes / closes.shift(1)).dropna()
-    hv20 = (
-        safe_float(log_rets.tail(20).std() * math.sqrt(252) * 100.0, 0.0)
-        if len(log_rets) >= 5
-        else 0.0
-    )
-
-    expiries = tk.options or ()
+def options_snapshot(tk, hist, calendar, spot, rate, today) -> dict:
+    expiries = with_retry(lambda: tk.options) or ()
     if not expiries:
-        stats["options_empty"] += 1
-        return None
+        return {"options_status": "none"}
+    dated = [(e, datetime.strptime(e, "%Y-%m-%d").date()) for e in expiries]
+    near = sorted(((e, d, (d - today).days) for e, d in dated
+                   if MIN_DTE <= (d - today).days <= MAX_DTE),
+                  key=lambda x: abs(x[2] - TARGET_DTE))
 
-    today = date.today()
-    valid_expiries = []
-    for exp_str in expiries:
-        exp_dt = datetime.strptime(exp_str, "%Y-%m-%d").date()
-        dte = (exp_dt - today).days
-        if 7 <= dte <= 65:
-            valid_expiries.append((exp_str, exp_dt, dte))
+    for exp_str, exp_dt, dte in near[:3]:
+        chain = with_retry(lambda: tk.option_chain(exp_str))
+        calls, puts = chain.calls, chain.puts
+        if calls.empty or puts.empty:
+            continue
+        if calls["openInterest"].fillna(0).sum() + puts["openInterest"].fillna(0).sum() < MIN_CHAIN_OI:
+            continue
+        c, p = quotes_by_strike(calls), quotes_by_strike(puts)
+        atm = [k for k in c.keys() & p.keys()
+               if abs(k / spot - 1) <= 0.075
+               and max(c[k][1], p[k][1]) <= MAX_ATM_SPREAD]
+        if not atm:
+            continue
+        k = min(atm, key=lambda x: abs(x - spot))
+        t = dte / 365
+        # Put-call parity forward: absorbs dividends and borrow cost.
+        fwd = k + (c[k][0] - p[k][0]) * math.exp(rate * t)
+        if not 0.8 <= fwd / spot <= 1.1:
+            continue
+        iv = implied_vol(c[k][0], fwd, k, t, rate, True)
+        if iv is None:
+            continue
 
-    if not valid_expiries:
-        stats["no_near_expiry"] += 1
-        return None
+        skew = None
+        otm = [s for s, q in p.items()
+               if 0.80 <= s / spot <= 0.95 and s < k and q[1] <= 0.5 and q[2] >= 10]
+        if otm:
+            s = max(otm)  # closest to 95% moneyness
+            put_iv = implied_vol(p[s][0], fwd, s, t, rate, False)
+            if put_iv is not None:
+                skew = (put_iv - iv) * 100
 
-    stats["chains_fetched"] += 1
+        fee = None
+        if max(c[k][1], p[k][1]) <= MAX_FEE_SPREAD:
+            ex_div = spot - expected_dividend(hist, calendar, today, exp_dt)
+            fee = (rate - math.log(fwd / ex_div) / t) * 100
 
-    # Pick an expiry closest to ~30 DTE for clean implied-range & ATM IV readings
-    ref_exp = min(valid_expiries, key=lambda x: abs(x[2] - 30))
-    ref_exp_str, ref_exp_dt, ref_dte = ref_exp
-
-    next_earnings = get_next_earnings_date(tk, today)
-    earnings_before_expiry = bool(next_earnings and next_earnings <= ref_exp_dt)
-
-    total_call_vol = 0
-    total_put_vol = 0
-    total_call_oi = 0
-    total_put_oi = 0
-
-    atm_iv_ref: Optional[float] = None
-    expected_move_pct: Optional[float] = None
-    implied_low: Optional[float] = None
-    implied_high: Optional[float] = None
-
-    # Aggregate OI by strike across near-term chains to find institutional Put Floor & Call Ceiling
-    put_oi_by_strike: dict[float, int] = {}
-    call_oi_by_strike: dict[float, int] = {}
-
-    best_call_sweep: Optional[dict] = None
-    best_put_sweep: Optional[dict] = None
-    fallback_contract = f"{ticker}_{ref_exp_str}"
-
-    # Scan up to 3 expiries, always including the ~30 DTE reference expiry
-    scan_expiries = [ref_exp] + [e for e in valid_expiries if e[0] != ref_exp_str][:2]
-
-    for exp_str, exp_dt, dte in scan_expiries:
-        chain = tk.option_chain(exp_str)
-        calls = chain.calls.copy()
-        puts = chain.puts.copy()
-
-        total_call_vol += int(calls["volume"].fillna(0).sum()) if not calls.empty else 0
-        total_put_vol += int(puts["volume"].fillna(0).sum()) if not puts.empty else 0
-        total_call_oi += int(calls["openInterest"].fillna(0).sum()) if not calls.empty else 0
-        total_put_oi += int(puts["openInterest"].fillna(0).sum()) if not puts.empty else 0
-
-        # Compute ATM IV & Implied Price Range on the ~30 DTE reference expiry
-        if exp_str == ref_exp_str and not calls.empty and not puts.empty:
-            atm_call = calls.iloc[(calls["strike"] - spot).abs().argsort()[:1]].iloc[0]
-            atm_put = puts.iloc[(puts["strike"] - spot).abs().argsort()[:1]].iloc[0]
-            fallback_contract = str(atm_call.get("contractSymbol") or fallback_contract)
-
-            c_iv = safe_float(atm_call.get("impliedVolatility"), 0.0) * 100.0
-            p_iv = safe_float(atm_put.get("impliedVolatility"), 0.0) * 100.0
-            valid_ivs = [v for v in (c_iv, p_iv) if 1.0 <= v <= 250.0]
-            if valid_ivs:
-                atm_iv_ref = round(sum(valid_ivs) / len(valid_ivs), 2)
-
-            c_bid = safe_float(atm_call.get("bid"), 0.0)
-            c_ask = safe_float(atm_call.get("ask"), 0.0)
-            c_mid = (c_bid + c_ask) / 2.0 if (c_bid > 0 and c_ask > 0) else safe_float(atm_call.get("lastPrice"), 0.0)
-
-            p_bid = safe_float(atm_put.get("bid"), 0.0)
-            p_ask = safe_float(atm_put.get("ask"), 0.0)
-            p_mid = (p_bid + p_ask) / 2.0 if (p_bid > 0 and p_ask > 0) else safe_float(atm_put.get("lastPrice"), 0.0)
-
-            if spot > 0 and (c_mid + p_mid) > 0:
-                move = ((c_mid + p_mid) / spot) * 100.0
-                if 0.5 <= move <= 80.0:
-                    expected_move_pct = round(move, 2)
-                    implied_low = round(spot * (1.0 - move / 100.0), 2)
-                    implied_high = round(spot * (1.0 + move / 100.0), 2)
-
-        # Accumulate Put Floor (<= spot) & Call Ceiling (>= spot) within ±25% of spot
-        if not puts.empty:
-            puts["vol"] = puts["volume"].fillna(0).astype(int)
-            puts["oi"] = puts["openInterest"].fillna(0).astype(int)
-            floor_band = puts[(puts["strike"] >= spot * 0.75) & (puts["strike"] <= spot * 1.01)]
-            for _, r in floor_band.iterrows():
-                st = safe_float(r["strike"], 0.0)
-                if st > 0 and int(r["oi"]) > 0:
-                    put_oi_by_strike[st] = put_oi_by_strike.get(st, 0) + int(r["oi"])
-
-            active_puts = puts[
-                (puts["strike"] >= spot * 0.80)
-                & (puts["strike"] <= spot * 1.10)
-                & (puts["vol"] >= 30)
-                & (puts["oi"] >= 10)
-            ].copy()
-            if not active_puts.empty:
-                active_puts["vol_oi"] = active_puts["vol"] / active_puts["oi"]
-                top_p = active_puts[active_puts["vol_oi"] >= 1.5].sort_values("vol_oi", ascending=False).head(1)
-                if not top_p.empty:
-                    row = top_p.iloc[0]
-                    cand = {
-                        "vol_oi": round(safe_float(row["vol_oi"], 0.0), 2),
-                        "vol": int(row["vol"]),
-                        "oi": int(row["oi"]),
-                        "strike": safe_float(row["strike"], spot),
-                        "contract": str(row["contractSymbol"]),
-                        "exp_dt": exp_dt,
-                        "dte": dte,
-                    }
-                    if not best_put_sweep or cand["vol_oi"] > best_put_sweep["vol_oi"]:
-                        best_put_sweep = cand
-
-        if not calls.empty:
-            calls["vol"] = calls["volume"].fillna(0).astype(int)
-            calls["oi"] = calls["openInterest"].fillna(0).astype(int)
-            ceil_band = calls[(calls["strike"] >= spot * 0.99) & (calls["strike"] <= spot * 1.25)]
-            for _, r in ceil_band.iterrows():
-                st = safe_float(r["strike"], 0.0)
-                if st > 0 and int(r["oi"]) > 0:
-                    call_oi_by_strike[st] = call_oi_by_strike.get(st, 0) + int(r["oi"])
-
-            active_calls = calls[
-                (calls["strike"] >= spot * 0.90)
-                & (calls["strike"] <= spot * 1.20)
-                & (calls["vol"] >= 30)
-                & (calls["oi"] >= 10)
-            ].copy()
-            if not active_calls.empty:
-                active_calls["vol_oi"] = active_calls["vol"] / active_calls["oi"]
-                top_c = active_calls[active_calls["vol_oi"] >= 1.5].sort_values("vol_oi", ascending=False).head(1)
-                if not top_c.empty:
-                    row = top_c.iloc[0]
-                    cand = {
-                        "vol_oi": round(safe_float(row["vol_oi"], 0.0), 2),
-                        "vol": int(row["vol"]),
-                        "oi": int(row["oi"]),
-                        "strike": safe_float(row["strike"], spot),
-                        "contract": str(row["contractSymbol"]),
-                        "exp_dt": exp_dt,
-                        "dte": dte,
-                    }
-                    if not best_call_sweep or cand["vol_oi"] > best_call_sweep["vol_oi"]:
-                        best_call_sweep = cand
-
-    put_floor_strike, put_floor_oi = (
-        max(put_oi_by_strike.items(), key=lambda kv: kv[1])
-        if put_oi_by_strike
-        else (None, 0)
-    )
-    call_ceiling_strike, call_ceiling_oi = (
-        max(call_oi_by_strike.items(), key=lambda kv: kv[1])
-        if call_oi_by_strike
-        else (None, 0)
-    )
-
-    pcr = (
-        round(total_put_vol / total_call_vol, 2)
-        if total_call_vol > 0
-        else (round(total_put_oi / total_call_oi, 2) if total_call_oi > 0 else None)
-    )
-    iv_spread = (atm_iv_ref - hv20) if (atm_iv_ref is not None and hv20 > 0) else 0.0
-
-    # Classify Equity Positioning Signal (1 clean signal per stock)
-    target_contract = fallback_contract
-    target_expiry = ref_exp_dt
-    target_dte = ref_dte
-    target_strike = round(spot, 2)
-    option_side = "CALL"
-    sig_vol = total_call_vol + total_put_vol
-    sig_oi = total_call_oi + total_put_oi
-    sig_vol_oi = 0.0
-
-    if best_call_sweep and (not best_put_sweep or best_call_sweep["vol_oi"] >= best_put_sweep["vol_oi"]):
-        signal_type = "Call Accumulation"
-        direction = "Bullish"
-        target_contract = best_call_sweep["contract"]
-        target_expiry = best_call_sweep["exp_dt"]
-        target_dte = best_call_sweep["dte"]
-        target_strike = best_call_sweep["strike"]
-        option_side = "CALL"
-        sig_vol = best_call_sweep["vol"]
-        sig_oi = best_call_sweep["oi"]
-        sig_vol_oi = best_call_sweep["vol_oi"]
-        flow_note = (
-            f"Fresh call sweep ({sig_vol:,} vol vs {sig_oi:,} OI, {sig_vol_oi}x) at "
-            f"${target_strike:g} ({target_dte}d)."
-        )
-    elif best_put_sweep:
-        signal_type = "Hedging Spike"
-        direction = "Bearish"
-        target_contract = best_put_sweep["contract"]
-        target_expiry = best_put_sweep["exp_dt"]
-        target_dte = best_put_sweep["dte"]
-        target_strike = best_put_sweep["strike"]
-        option_side = "PUT"
-        sig_vol = best_put_sweep["vol"]
-        sig_oi = best_put_sweep["oi"]
-        sig_vol_oi = best_put_sweep["vol_oi"]
-        flow_note = (
-            f"Fresh put hedging spike ({sig_vol:,} vol vs {sig_oi:,} OI, {sig_vol_oi}x) at "
-            f"${target_strike:g} ({target_dte}d)."
-        )
-    elif pcr is not None and pcr <= 0.65:
-        signal_type = "Bullish Skew"
-        direction = "Bullish"
-        flow_note = f"Call-heavy positioning (P/C {pcr:.2f}) across near-term expiries."
-    elif pcr is not None and pcr >= 1.25:
-        signal_type = "Heavy Hedging"
-        direction = "Bearish"
-        option_side = "PUT"
-        flow_note = f"Elevated put hedging (P/C {pcr:.2f})—caution before adding shares."
-    elif iv_spread >= 8.0:
-        signal_type = "Event / IV Risk"
-        direction = "Neutral / Vol"
-        flow_note = (
-            f"ATM IV ({atm_iv_ref:.1f}%) sits +{iv_spread:.1f} pts above HV20 ({hv20:.1f}%)—"
-            + ("earnings event priced in." if earnings_before_expiry else "unannounced catalyst/volatility priced in.")
-        )
-    elif iv_spread <= -3.0:
-        signal_type = "Quiet / Low Vol"
-        direction = "Neutral / Vol"
-        flow_note = (
-            f"ATM IV ({atm_iv_ref:.1f}%) trades {abs(iv_spread):.1f} pts below HV20 ({hv20:.1f}%)—"
-            "calm options pricing relative to recent share movement."
-        )
-    else:
-        signal_type = "Balanced Flow"
-        direction = "Neutral / Vol"
-        flow_note = "Balanced positioning with no unusual hedging or sweep activity."
-
-    return {
-        "ticker": ticker,
-        "company_name": company_name,
-        "sub_sector": sub_sector,
-        "key_materials": key_materials[:140],
-        "spot_price": round(spot, 4),
-        "signal_type": signal_type,
-        "direction": direction,
-        "target_contract": target_contract,
-        "expiry_date": target_expiry,
-        "dte": target_dte,
-        "strike": target_strike,
-        "option_side": option_side,
-        "volume": sig_vol,
-        "open_interest": sig_oi,
-        "vol_oi_ratio": sig_vol_oi,
-        "atm_iv_pct": atm_iv_ref,
-        "hv20_pct": round(hv20, 2),
-        "expected_move_pct": expected_move_pct,
-        "put_call_vol_ratio": pcr,
-        "pct_vs_50d": pct_vs_50d,
-        "pct_off_52w_high": pct_off_52w_high,
-        "put_floor_strike": put_floor_strike,
-        "put_floor_oi": put_floor_oi,
-        "call_ceiling_strike": call_ceiling_strike,
-        "call_ceiling_oi": call_ceiling_oi,
-        "implied_low": implied_low,
-        "implied_high": implied_high,
-        "next_earnings_date": next_earnings,
-        "earnings_before_expiry": earnings_before_expiry,
-        "rationale": flow_note,
-    }
+        call_vol = calls["volume"].fillna(0).sum()
+        put_vol = puts["volume"].fillna(0).sum()
+        return {
+            "options_status": "ok", "expiry_date": exp_dt, "dte": dte,
+            "atm_iv_pct": rnd(iv * 100), "put_skew_pts": rnd(skew),
+            "borrow_fee_pct": rnd(fee),
+            "put_call_vol_ratio": rnd(put_vol / call_vol)
+            if call_vol > 0 and call_vol + put_vol >= 200 else None,
+            "big_put_oi_strike": oi_wall(puts, spot * 0.75, spot),
+            "big_call_oi_strike": oi_wall(calls, spot, spot * 1.25),
+            "unusual_activity": unusual_activity(calls, puts),
+        }
+    return {"options_status": "thin"}
 
 
-def run_scanner():
-    db_url = os.environ["DATABASE_URL"]
-    conn = psycopg.connect(db_url, autocommit=True)
-    session = build_yf_session()
-    stats = {
-        "skipped_ticker": 0,
-        "history_empty": 0,
-        "options_empty": 0,
-        "no_near_expiry": 0,
-        "chains_fetched": 0,
-    }
+# ---------------------------------------------------------------- per ticker
+def analyze(symbol, meta, bench, rate) -> Optional[dict]:
+    hist = daily_history(symbol)
+    closes = hist["Close"]
+    today = datetime.now(NY).date()
+    if len(closes) < 30 or (today - closes.index[-1].date()).days > 5:
+        return None  # too short, halted or stale
+    spot = float(closes.iloc[-1])
+    tk = yf.Ticker(symbol)
+
+    row = dict.fromkeys(COLUMNS)
+    row.update(meta, as_of=closes.index[-1].date(), spot=rnd(spot, 4))
+    rets = (closes / closes.shift(1)).map(math.log).dropna()
+    for n in (20, 60):
+        row[f"hv{n}_pct"] = rnd(rets.tail(n).std() * math.sqrt(252) * 100)
+    for n in (50, 200):
+        if len(closes) >= n:
+            row[f"pct_vs_{n}d"] = rnd((spot / closes.tail(n).mean() - 1) * 100)
+    row["pct_off_52w_high"] = rnd((spot / closes.tail(252).max() - 1) * 100)
+    if len(closes) >= 127:
+        # 6-month return skipping the latest month, minus the sector's.
+        b = bench.reindex(closes.index, method="ffill")
+        row["rel_strength_pct"] = rnd(
+            ((closes.iloc[-22] / closes.iloc[-127]) - (b.iloc[-22] / b.iloc[-127])) * 100)
+
     try:
-        ensure_schema_columns(conn)
-        us_materials_rows = get_us_advanced_materials_universe(conn)
-        print(f"Scanning equity positioning & options levels for {len(us_materials_rows)} US advanced materials equities...")
+        calendar = tk.calendar or {}
+    except Exception:
+        calendar = {}
+    upcoming = [d for d in calendar.get("Earnings Date") or []
+                if isinstance(d, date) and d >= today]
+    row["next_earnings_date"] = min(upcoming) if upcoming else None
 
-        all_rows: List[dict] = []
-        for raw_ticker, name, sub_sector, key_materials in us_materials_rows:
-            ticker = clean_us_ticker(raw_ticker)
-            if not ticker:
-                stats["skipped_ticker"] += 1
+    try:
+        row.update(options_snapshot(tk, hist, calendar, spot, rate, today))
+    except Exception as exc:  # keep the price read even if options fail
+        print(f"[WARN] {symbol} options: {exc}")
+        row["options_status"] = "error"
+    return row
+
+
+# ---------------------------------------------------------------- judgement
+def classify(rows: list, history: dict) -> None:
+    peers = [r["put_skew_pts"] for r in rows if r["put_skew_pts"] is not None]
+    for r in rows:
+        past = [h for h in history.get(r["ticker"], []) if h[0] < r["as_of"]]
+        flags, notes = [], []
+
+        fee_now = r["borrow_fee_pct"]
+        fees = [f for d, _, f in past if f is not None and (r["as_of"] - d).days <= 14][-4:]
+        fees += [fee_now] if fee_now is not None else []
+        confirmed = len(fees) >= 3 and median(fees) >= BORROW_FLAG_PCT
+        extreme = fee_now is not None and fee_now >= BORROW_EXTREME_PCT
+        r["flag_borrow"] = confirmed or extreme
+        if r["flag_borrow"]:
+            level = median(fees) if confirmed else fee_now
+            flags.append(f"options imply ~{level:.0f}%/yr borrow cost: verify with your broker")
+        elif fee_now is not None and fee_now >= BORROW_FLAG_PCT:
+            notes.append(f"one reading implies ~{fee_now:.0f}% borrow cost (unconfirmed)")
+
+        skew, r["flag_skew"] = r["put_skew_pts"], False
+        own = [s for d, s, _ in past if s is not None and (r["as_of"] - d).days <= 365][-252:]
+        ref, basis = (own, "own past year") if len(own) >= 60 else (peers, "peers today")
+        if skew is not None and len(ref) >= 10:
+            below, equal = sum(x < skew for x in ref), sum(x == skew for x in ref)
+            r["skew_pctile"] = rnd(100 * (below + equal / 2) / len(ref), 0)
+            r["flag_skew"] = r["skew_pctile"] >= SKEW_FLAG_PCTILE and skew >= SKEW_FLAG_MIN_PTS
+            if r["flag_skew"]:
+                flags.append(f"downside protection unusually dear (+{skew:.0f} vol pts vs {basis})")
+
+        days = (r["next_earnings_date"] - r["as_of"]).days if r["next_earnings_date"] else None
+        hv = max(r["hv20_pct"] or 0, r["hv60_pct"] or 0)
+        iv = r["atm_iv_pct"]
+        earnings_inside = days is not None and r["dte"] is not None and days <= r["dte"]
+        r["flag_rich_iv"] = bool(iv and hv and iv / hv >= RICH_IV_RATIO and not earnings_inside)
+        if r["flag_rich_iv"]:
+            flags.append(f"IV {iv:.0f}% vs realised {hv:.0f}% with no known earnings before expiry: find out why")
+
+        # Size off whichever is larger: what options expect or what just happened.
+        sigma = max(iv or 0, hv)
+        if sigma > 0:
+            move = sigma * math.sqrt(TARGET_DTE / 365)
+            r["move_30d_pct"] = rnd(move)
+            r["range_low_30d"] = rnd(max(0, r["spot"] * (1 - move / 100)))
+            r["range_high_30d"] = rnd(r["spot"] * (1 + move / 100))
+            r["max_position_pct"] = rnd(min(MAX_POSITION_PCT, RISK_BUDGET_PCT / move * 100), 1)
+
+        vs200, rs = r["pct_vs_200d"], r["rel_strength_pct"]
+        if vs200 is None or rs is None:
+            stance = "TOO_NEW"
+        elif vs200 < 0 and rs < 0:
+            stance = "AVOID_TREND"
+            notes.append("below 200-day average and lagging sector")
+        elif flags:
+            stance = "CAUTION"
+        elif not (vs200 > 0 and rs > 0):
+            stance = "WATCH"
+            notes.append("trend and sector-relative strength disagree")
+        elif days is not None and days <= EARNINGS_WAIT_DAYS:
+            stance = "WAIT_EARNINGS"
+        elif r["options_status"] != "ok":
+            stance = "PRICE_ONLY"
+            notes.append(f"uptrend; no usable options read ({r['options_status']})")
+        else:
+            stance = "CANDIDATE"
+            notes.append("uptrend, beating sector, no options warning")
+
+        if days is not None and days <= 30:
+            notes.append(f"earnings in {days}d")
+        elif days is None:
+            notes.append("earnings date unknown")
+        if r["options_status"] == "ok" and fee_now is None:
+            notes.append("quotes too wide to estimate borrow cost")
+        if r["unusual_activity"]:
+            notes.append(r["unusual_activity"])
+        r["stance"], r["reasons"] = stance, "; ".join(flags + notes)
+
+
+# ---------------------------------------------------------------- database
+def load_universe(conn) -> list:
+    return conn.execute(
+        """
+        SELECT e.ticker, e.company_name,
+               COALESCE(e.sub_sector, 'Advanced Materials'),
+               COALESCE(STRING_AGG(DISTINCT m.canonical_name, ', ' ORDER BY m.canonical_name)
+                          FILTER (WHERE m.tier = 'T2'),
+                        e.sub_sector, 'Advanced Materials')
+        FROM equities_universe e
+        LEFT JOIN company_material_links cml ON cml.ticker = e.ticker AND cml.role = 'sells'
+        LEFT JOIN materials m ON m.id = cml.material_id
+        GROUP BY e.ticker, e.company_name, e.sub_sector, e.market_cap_usd
+        ORDER BY e.market_cap_usd DESC NULLS LAST, e.ticker
+        """
+    ).fetchall()
+
+
+def ensure_table(conn) -> None:
+    cols = ", ".join(f"{n} {t}" for n, t in COLUMNS.items())
+    conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE} ({cols}, "
+                 "scanned_at timestamptz, PRIMARY KEY (ticker, as_of))")
+    conn.execute(
+        f"CREATE OR REPLACE VIEW {TABLE}_latest AS "
+        f"SELECT DISTINCT ON (ticker) * FROM {TABLE} "
+        f"WHERE as_of >= (SELECT max(as_of) FROM {TABLE}) - 4 "
+        "ORDER BY ticker, as_of DESC")
+
+
+def load_history(conn) -> dict:
+    if conn.execute("SELECT to_regclass(%s)", (TABLE,)).fetchone()[0] is None:
+        return {}
+    out: dict = {}
+    for ticker, as_of, skew, fee in conn.execute(
+        f"SELECT ticker, as_of, put_skew_pts, borrow_fee_pct FROM {TABLE} "
+        "WHERE as_of >= CURRENT_DATE - 400 ORDER BY ticker, as_of"
+    ):
+        out.setdefault(ticker, []).append((as_of, skew, fee))
+    return out
+
+
+def save(conn, rows: list) -> None:
+    """Upsert only. A failed run can never erase earlier results."""
+    names = list(COLUMNS)
+    updates = ", ".join(f"{n} = EXCLUDED.{n}" for n in names + ["scanned_at"])
+    sql = (
+        f"INSERT INTO {TABLE} AS t ({', '.join(names)}, scanned_at) "
+        f"VALUES ({', '.join(f'%({n})s' for n in names)}, now()) "
+        f"ON CONFLICT (ticker, as_of) DO UPDATE SET {updates} "
+        # An after-hours rerun must not overwrite a good intraday options read.
+        "WHERE EXCLUDED.options_status = 'ok' OR t.options_status <> 'ok'"
+    )
+    with conn.transaction(), conn.cursor() as cur:
+        cur.executemany(sql, rows)
+
+
+# ---------------------------------------------------------------- commands
+def scan(conn, dry_run: bool) -> int:
+    if not market_is_open():
+        print("[WARN] Market looks closed: expect many 'thin' options reads.")
+    universe, seen = [], set()
+    skipped = []
+    for raw, name, sub, mats in load_universe(conn):
+        symbol = clean_us_ticker(raw)
+        if not symbol:
+            skipped.append(raw)
+        elif symbol not in seen:
+            seen.add(symbol)
+            universe.append((symbol, {"ticker": symbol, "company_name": name,
+                                      "sub_sector": sub, "key_materials": mats[:140]}))
+    if skipped:
+        print(f"Skipped as non-US or unrecognised: {', '.join(skipped)}")
+    if not universe:
+        print("No US tickers found.")
+        return 1
+
+    bench = daily_history(BENCHMARK)["Close"]
+    rate = risk_free_rate()
+    rows = []
+    for i, (symbol, meta) in enumerate(universe, 1):
+        try:
+            row = analyze(symbol, meta, bench, rate)
+            if row:
+                rows.append(row)
+            print(f"[{i}/{len(universe)}] {symbol}: "
+                  f"{row['options_status'] if row else 'skipped (short or stale history)'}")
+        except Exception as exc:
+            print(f"[{i}/{len(universe)}] {symbol}: FAILED {exc}")
+        time.sleep(0.5)
+
+    if not rows:
+        print("Nothing analysed; database left untouched.")
+        return 1
+    if not dry_run:
+        ensure_table(conn)
+    classify(rows, load_history(conn))
+    if not dry_run:
+        save(conn, rows)
+
+    df = pd.DataFrame(rows, columns=list(COLUMNS))
+    df["_order"] = df["stance"].map(STANCE_ORDER.index)
+    df = df.sort_values(["_order", "rel_strength_pct"], ascending=[True, False]).drop(columns="_order")
+    path = f"shortlist_{datetime.now(NY):%Y-%m-%d_%H%M}.csv"
+    df.to_csv(path, index=False)
+
+    print(f"\n{'TICKER':<7}{'STANCE':<15}{'PRICE':>9}{'vs SECT':>9}{'30d ±':>7}{'MAX POS':>9}  WHY")
+    for r in df.astype(object).where(df.notna(), None).to_dict("records"):
+        num = lambda v, f: "-" if v is None else format(v, f)
+        print(f"{r['ticker']:<7}{r['stance']:<15}{r['spot']:>9.2f}"
+              f"{num(r['rel_strength_pct'], '+.0f'):>8}%{num(r['move_30d_pct'], '.0f'):>6}%"
+              f"{num(r['max_position_pct'], '.1f'):>8}%  {r['reasons']}")
+
+    coverage = len(rows) / len(universe)
+    ok = sum(r["options_status"] == "ok" for r in rows)
+    print(f"\n{len(rows)}/{len(universe)} analysed, {ok} with a usable options read. CSV: {path}")
+    if coverage < 0.8:
+        print("[WARN] Over 20% missing; peer comparisons are less reliable.")
+        return 1
+    return 0
+
+
+def evaluate(conn, hold: int = 21) -> int:
+    """Forward return minus benchmark, by label, one reading per ticker per month."""
+    if conn.execute("SELECT to_regclass(%s)", (TABLE,)).fetchone()[0] is None:
+        print("No history yet.")
+        return 0
+    recs = conn.execute(
+        f"SELECT ticker, as_of, stance, flag_borrow, flag_skew, flag_rich_iv "
+        f"FROM {TABLE} ORDER BY ticker, as_of").fetchall()
+    df = pd.DataFrame(recs, columns=["ticker", "as_of", "stance", "borrow", "skew", "rich_iv"])
+    if df.empty:
+        print("No history yet.")
+        return 0
+    df["month"] = pd.to_datetime(df["as_of"]).dt.to_period("M")
+    df = df.drop_duplicates(["ticker", "month"])
+    bench = daily_history(BENCHMARK, "5y")["Close"]
+
+    results = []
+    for ticker, group in df.groupby("ticker"):
+        try:
+            closes = daily_history(ticker, "5y")["Close"]
+        except Exception as exc:
+            print(f"[WARN] {ticker}: {exc} (dropping it flatters results if delisted)")
+            continue
+        for rec in group.to_dict("records"):
+            # Enter at the next session's close to avoid look-ahead.
+            i = closes.index.searchsorted(pd.Timestamp(rec["as_of"]), side="right")
+            if i + hold >= len(closes):
                 continue
-            try:
-                row = analyze_ticker_equity_positioning(
-                    ticker, name, sub_sector, key_materials, session, stats
-                )
-                if row:
-                    all_rows.append(row)
-                    print(
-                        f"[OK] {ticker} (${row['spot_price']:.2f}): {row['signal_type']} | "
-                        f"Floor={row['put_floor_strike']} Ceil={row['call_ceiling_strike']} "
-                        f"Move=±{row['expected_move_pct']}% Earn={row['next_earnings_date']}"
-                    )
-                time.sleep(0.35)
-            except Exception as e:
-                print(f"[WARN] {ticker}: {e}")
+            start, end = closes.index[i], closes.index[i + hold]
+            excess = (closes.iloc[i + hold] / closes.iloc[i]) - (bench.asof(end) / bench.asof(start))
+            results.append({**rec, "excess_pct": excess * 100})
+    if not results:
+        print(f"No reading is {hold} trading days old yet.")
+        return 0
 
-        print(f"Scan diagnostics: {stats}")
+    out = pd.DataFrame(results)
+    summary = lambda s: s.agg(n="size", mean="mean", median="median",
+                              beat_rate=lambda x: (x > 0).mean() * 100).round(2)
+    print(f"{hold}-day return minus {BENCHMARK} (%), {out['month'].nunique()} month(s)\n")
+    print(summary(out.groupby("stance")["excess_pct"]).to_string())
+    for flag in ("borrow", "skew", "rich_iv"):
+        print(f"\nflag: {flag}")
+        print(summary(out.groupby(flag)["excess_pct"]).to_string())
+    print("\nStocks in one sector move together, so n overstates the evidence. "
+          "Treat under 12 months as anecdote.")
+    return 0
 
-        with conn.transaction():
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM us_options_signals;")
-                if all_rows:
-                    cur.executemany(
-                        """
-                        INSERT INTO us_options_signals (
-                          ticker, company_name, sub_sector, key_materials, spot_price,
-                          signal_type, direction, target_contract, expiry_date, dte,
-                          strike, option_side, volume, open_interest, vol_oi_ratio,
-                          atm_iv_pct, hv20_pct, expected_move_pct, put_call_vol_ratio,
-                          pct_vs_50d, pct_off_52w_high, put_floor_strike, put_floor_oi,
-                          call_ceiling_strike, call_ceiling_oi, implied_low, implied_high,
-                          next_earnings_date, earnings_before_expiry, rationale, scanned_at
-                        ) VALUES (
-                          %(ticker)s, %(company_name)s, %(sub_sector)s, %(key_materials)s, %(spot_price)s,
-                          %(signal_type)s, %(direction)s, %(target_contract)s, %(expiry_date)s, %(dte)s,
-                          %(strike)s, %(option_side)s, %(volume)s, %(open_interest)s, %(vol_oi_ratio)s,
-                          %(atm_iv_pct)s, %(hv20_pct)s, %(expected_move_pct)s, %(put_call_vol_ratio)s,
-                          %(pct_vs_50d)s, %(pct_off_52w_high)s, %(put_floor_strike)s, %(put_floor_oi)s,
-                          %(call_ceiling_strike)s, %(call_ceiling_oi)s, %(implied_low)s, %(implied_high)s,
-                          %(next_earnings_date)s, %(earnings_before_expiry)s, %(rationale)s, NOW()
-                        );
-                        """,
-                        all_rows,
-                    )
-        print(f"Saved {len(all_rows)} US advanced materials equity positioning profiles.")
-    finally:
-        conn.close()
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", nargs="?", default="scan", choices=["scan", "evaluate"])
+    parser.add_argument("--dry-run", action="store_true", help="scan without writing to the DB")
+    args = parser.parse_args()
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
+        return evaluate(conn) if args.command == "evaluate" else scan(conn, args.dry_run)
 
 
 if __name__ == "__main__":
-    run_scanner()
+    sys.exit(main())
