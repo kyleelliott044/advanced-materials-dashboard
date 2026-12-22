@@ -13,6 +13,11 @@ interface Row {
   sub_sector: string | null;
   key_materials: string | null;
   stance: Stance;
+  score: number | null;
+  adv_20d_m: number | null;
+  stop_ref: number | null;
+  iv_term_slope: number | null;
+  flag_term: boolean | null;
   reasons: string | null;
   spot: number;
   pct_vs_50d: number | null;
@@ -52,7 +57,7 @@ const STANCES: Record<Stance, { label: string; tone: string; meaning: string }> 
   CANDIDATE: { label: "Research", tone: GREEN, meaning: "Uptrend, beating XLB, no options warning" },
   PRICE_ONLY: { label: "Price only", tone: SKY, meaning: "Uptrend, but no usable options data" },
   WAIT_EARNINGS: { label: "Wait for earnings", tone: AMBER, meaning: "Uptrend, earnings within 14 days" },
-  WATCH: { label: "Watch", tone: SLATE, meaning: "Trend signals disagree" },
+  WATCH: { label: "Watch", tone: SLATE, meaning: "Mixed trend, or too thinly traded" },
   CAUTION: { label: "Caution", tone: AMBER, meaning: "Options raise a warning to check first" },
   TOO_NEW: { label: "Too new", tone: SLATE, meaning: "Not enough price history" },
   AVOID_TREND: { label: "Avoid for now", tone: ROSE, meaning: "Below 200-day average and lagging XLB" },
@@ -95,18 +100,20 @@ async function EquityTable() {
              range_low_30d, range_high_30d, put_skew_pts, skew_pctile,
              borrow_fee_pct, put_call_vol_ratio, big_put_oi_strike,
              big_call_oi_strike, max_position_pct, flag_borrow, flag_skew,
-             flag_rich_iv, scanned_at,
+             flag_rich_iv, scanned_at, score, adv_20d_m, stop_ref,
+             iv_term_slope, flag_term,
              as_of::text AS as_of,
              next_earnings_date::text AS next_earnings_date
       FROM equity_option_overlay_latest
     `) as Row[];
   } catch (error) {
     console.error("equity_option_overlay_latest query failed", error);
-    const missing = (error as { code?: string }).code === "42P01";
+    // 42P01: no table or view yet. 42703: created by an older scanner.
+    const missing = ["42P01", "42703"].includes((error as { code?: string }).code ?? "");
     return (
       <Notice>
         {missing
-          ? "No scan results yet. Run python pipeline/scan_us_options.py once to create them."
+          ? "Scan results are missing or out of date. Run python pipeline/scan_us_options.py once to update them."
           : "Couldn’t load scan results. Check DATABASE_URL and the server log, then reload."}
       </Notice>
     );
@@ -119,6 +126,7 @@ async function EquityTable() {
   rows.sort(
     (a, b) =>
       ORDER.indexOf(a.stance) - ORDER.indexOf(b.stance) ||
+      (b.score ?? -1) - (a.score ?? -1) ||
       (b.rel_strength_pct ?? -Infinity) - (a.rel_strength_pct ?? -Infinity)
   );
 
@@ -183,6 +191,9 @@ async function EquityTable() {
                     <div className="max-w-[140px] truncate text-[11px] text-slate-400">
                       {r.company_name}
                     </div>
+                    {r.adv_20d_m != null && (
+                      <div className="text-[11px] text-slate-400">${r.adv_20d_m.toFixed(1)}M/day</div>
+                    )}
                     {r.as_of !== newest && (
                       <div className="text-[11px] text-amber-300">Old: {r.as_of}</div>
                     )}
@@ -192,6 +203,9 @@ async function EquityTable() {
                     <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-semibold ${stance.tone}`}>
                       {stance.label}
                     </span>
+                    <div className="mt-1 font-mono text-[11px] text-slate-400">
+                      Score {num(r.score)}
+                    </div>
                   </td>
 
                   <td className="px-4 py-3 font-mono whitespace-nowrap">
@@ -211,6 +225,7 @@ async function EquityTable() {
                     <div className="text-slate-200">
                       Max size {r.max_position_pct == null ? "—" : `${r.max_position_pct}%`}
                     </div>
+                    <div className="text-slate-400">Stop ref. {usd(r.stop_ref)}</div>
                     <div className={toEarnings != null && toEarnings <= 14 ? "text-amber-300" : "text-slate-400"}>
                       {toEarnings == null
                         ? "Earnings date unknown"
@@ -225,6 +240,12 @@ async function EquityTable() {
                       <>
                         <div className={r.flag_rich_iv ? "text-amber-300" : ""}>
                           Implied {num(r.atm_iv_pct, "%")}, actual {num(hv, "%")}
+                        </div>
+                        <div className={r.flag_term ? "text-amber-300" : ""}>
+                          Near vs later IV{" "}
+                          {r.iv_term_slope == null
+                            ? "—"
+                            : `${r.iv_term_slope >= 0 ? "+" : ""}${r.iv_term_slope.toFixed(1)} pts`}
                         </div>
                         <div className={r.flag_skew ? "text-amber-300" : ""}>
                           Put skew {num(r.put_skew_pts, " pts")}
@@ -263,7 +284,9 @@ async function EquityTable() {
 
       <p className="mt-4 max-w-prose text-[11px] text-slate-400">
         “Research” means worth investigating, not a buy signal. Valuation, debt and material
-        prices are not assessed. Max size follows the scanner’s risk settings and applies per
+        prices are not assessed. Score (0 to 100) ranks trend strength against the other stocks
+        in that scan, less risk penalties. Stop ref. is a volatility-based reference price; a
+        gap can jump past it. Max size follows the scanner’s risk settings and applies per
         stock, not to your whole materials exposure.
       </p>
     </>
@@ -290,7 +313,7 @@ export default function TradingIdeasPage() {
       <main className="mx-auto max-w-7xl px-6 py-8">
         <h1 className="mb-1 font-mono text-xl font-bold tracking-tight">Stock research radar</h1>
         <p className="mb-5 text-xs text-slate-400">
-          US advanced materials shares, ranked by price trend and checked against options pricing.
+          US advanced materials shares, grouped by verdict, then ranked by score.
         </p>
         <Suspense fallback={<div className="font-mono text-xs text-slate-400">Loading scan results…</div>}>
           <EquityTable />
