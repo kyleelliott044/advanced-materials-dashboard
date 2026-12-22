@@ -1,13 +1,13 @@
 """US advanced-materials stock screener with an options-market risk overlay.
 
 For someone who buys SHARES. Price trend, momentum, and liquidity decide what
-is worth researching. Options prices can only hold a name back (borrow cost,
-downside-protection price, unexplained volatility / inverted term structure)
-and size the position. No output is a buy signal.
+is worth researching.
+Options prices can only hold a name back (borrow cost, downside-protection
+price, unexplained volatility, inverted term structure) and size the position. No output is a buy signal.
 
     python us_materials_scanner.py              # scan, store, write CSV
     python us_materials_scanner.py --dry-run    # scan and CSV, no DB writes
-    python us_materials_scanner.py evaluate     # did the labels & scores work?
+    python us_materials_scanner.py evaluate     # did the labels and score work?
 
 Best run on trading days around 15:30 New York time: free option quotes are
 unusable when the market is closed.
@@ -35,11 +35,17 @@ NY = ZoneInfo("America/New_York")
 BENCHMARK = os.getenv("BENCHMARK", "XLB")
 RISK_BUDGET_PCT = float(os.getenv("RISK_BUDGET_PCT", "1.0"))
 MAX_POSITION_PCT = float(os.getenv("MAX_POSITION_PCT", "10"))
-MIN_ADV_M = float(os.getenv("MIN_ADV_M", "1.0"))
+MIN_ADV_M = float(os.getenv("MIN_ADV_M", "1.0"))  # $ millions traded per day
 
 # Judgment calls, not fitted values. Revisit them with `evaluate`.
 MIN_DTE, MAX_DTE, TARGET_DTE = 10, 60, 30
-BACK_MIN_DTE, BACK_MAX_DTE, BACK_TARGET_DTE = 61, 120, 90
+# Up to 200 days: names on a Feb/May cycle can have nothing between 61 and 120.
+BACK_MIN_DTE, BACK_MAX_DTE, BACK_TARGET_DTE = 61, 200, 90
+TERM_INV_FLAG_PTS = 6.0       # front minus back ATM IV, and also
+TERM_INV_RATIO = 1.10         # front at least 10% above back
+CORR_GROUP = 0.70             # 120-day return correlation
+ATR_STOP_MULT = 2.5
+SCORE_VERSION = 2             # bump when the formula changes
 MIN_CHAIN_OI = 200
 MAX_ATM_SPREAD = 0.35         # (ask - bid) / mid
 MAX_FEE_SPREAD = 0.15         # borrow estimate needs tighter quotes
@@ -48,59 +54,32 @@ BORROW_EXTREME_PCT = 25.0     # a single reading is enough
 SKEW_FLAG_PCTILE = 80
 SKEW_FLAG_MIN_PTS = 5.0
 RICH_IV_RATIO = 1.35
-TERM_INV_FLAG_PTS = 6.0       # front ATM IV minus back ATM IV (vol pts)
 EARNINGS_WAIT_DAYS = 14
 
-STANCE_ORDER = [
-    "CANDIDATE",
-    "PRICE_ONLY",
-    "WAIT_EARNINGS",
-    "WATCH",
-    "CAUTION",
-    "TOO_NEW",
-    "AVOID_TREND",
-]
+STANCE_ORDER = ["CANDIDATE", "PRICE_ONLY", "WAIT_EARNINGS", "WATCH",
+                "CAUTION", "TOO_NEW", "AVOID_TREND"]
 
 TABLE = "equity_option_overlay"
 COLUMNS = {
-    "ticker": "text",
-    "as_of": "date",
-    "company_name": "text",
-    "sub_sector": "text",
-    "key_materials": "text",
-    "stance": "text",
-    "score": "double precision",
-    "reasons": "text",
-    "spot": "double precision",
-    "adv_20d_m": "double precision",
-    "pct_vs_50d": "double precision",
-    "pct_vs_200d": "double precision",
-    "trend_stack": "boolean",
-    "pct_off_52w_high": "double precision",
-    "rel_strength_pct": "double precision",
-    "atr14_pct": "double precision",
-    "hv20_pct": "double precision",
-    "hv60_pct": "double precision",
-    "options_status": "text",
-    "expiry_date": "date",
-    "dte": "integer",
-    "atm_iv_pct": "double precision",
-    "iv_term_slope": "double precision",
-    "move_30d_pct": "double precision",
-    "range_low_30d": "double precision",
-    "range_high_30d": "double precision",
-    "put_skew_pts": "double precision",
-    "skew_pctile": "double precision",
-    "borrow_fee_pct": "double precision",
-    "put_call_vol_ratio": "double precision",
-    "big_put_oi_strike": "double precision",
-    "big_call_oi_strike": "double precision",
-    "unusual_activity": "text",
-    "next_earnings_date": "date",
-    "max_position_pct": "double precision",
-    "flag_borrow": "boolean",
-    "flag_skew": "boolean",
-    "flag_rich_iv": "boolean",
+    "ticker": "text", "as_of": "date", "company_name": "text",
+    "sub_sector": "text", "key_materials": "text", "stance": "text",
+    "reasons": "text", "score": "double precision", "score_version": "integer",
+    "adv_20d_m": "double precision", "trend_stack": "boolean",
+    "atr14_pct": "double precision", "stop_ref": "double precision",
+    "iv_term_slope": "double precision", "flag_term": "boolean",
+    "moves_with": "text", "spot": "double precision",
+    "pct_vs_50d": "double precision", "pct_vs_200d": "double precision",
+    "pct_off_52w_high": "double precision", "rel_strength_pct": "double precision",
+    "hv20_pct": "double precision", "hv60_pct": "double precision",
+    "options_status": "text", "expiry_date": "date", "dte": "integer",
+    "atm_iv_pct": "double precision", "move_30d_pct": "double precision",
+    "range_low_30d": "double precision", "range_high_30d": "double precision",
+    "put_skew_pts": "double precision", "skew_pctile": "double precision",
+    "borrow_fee_pct": "double precision", "put_call_vol_ratio": "double precision",
+    "big_put_oi_strike": "double precision", "big_call_oi_strike": "double precision",
+    "unusual_activity": "text", "next_earnings_date": "date",
+    "max_position_pct": "double precision", "flag_borrow": "boolean",
+    "flag_skew": "boolean", "flag_rich_iv": "boolean",
 }
 
 
@@ -115,10 +94,6 @@ def safe_float(val, default: float = 0.0) -> float:
 
 def rnd(val, digits: int = 2) -> Optional[float]:
     return None if val is None or not math.isfinite(val) else round(float(val), digits)
-
-
-def clamp(val: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, val))
 
 
 def clean_us_ticker(raw: str) -> Optional[str]:
@@ -206,24 +181,18 @@ def quotes_by_strike(df: pd.DataFrame) -> dict:
         mid = (bid + ask) / 2
         if bid > 0 and ask >= bid and mid >= 0.10:
             out[safe_float(row["strike"])] = (
-                mid,
-                (ask - bid) / mid,
-                safe_float(row.get("openInterest")),
-            )
+                mid, (ask - bid) / mid, safe_float(row.get("openInterest")))
     return out
 
 
-def _chain_atm_iv(tk, exp_str: str, dte: int, spot: float, rate: float) -> Optional[float]:
-    """Lightweight ATM IV helper used for back-month term-structure slope."""
+def _chain_atm_iv(tk, exp_str, dte, spot, rate) -> Optional[float]:
+    """ATM IV only, for the back month of the term structure."""
     chain = with_retry(lambda: tk.option_chain(exp_str))
-    calls, puts = chain.calls, chain.puts
-    if calls.empty or puts.empty:
+    if chain.calls.empty or chain.puts.empty:
         return None
-    c, p = quotes_by_strike(calls), quotes_by_strike(puts)
-    atm = [
-        k for k in c.keys() & p.keys()
-        if abs(k / spot - 1) <= 0.08 and max(c[k][1], p[k][1]) <= MAX_ATM_SPREAD
-    ]
+    c, p = quotes_by_strike(chain.calls), quotes_by_strike(chain.puts)
+    atm = [k for k in c.keys() & p.keys()
+           if abs(k / spot - 1) <= 0.08 and max(c[k][1], p[k][1]) <= MAX_ATM_SPREAD]
     if not atm:
         return None
     k = min(atm, key=lambda x: abs(x - spot))
@@ -273,11 +242,8 @@ def unusual_activity(calls, puts) -> Optional[str]:
             premium = vol * price * 100
             if vol >= 500 and vol >= 3 * max(oi, 1) and premium >= 250_000:
                 if best is None or premium > best[0]:
-                    best = (
-                        premium,
-                        f"heavy ${row['strike']:g} {side} trading "
-                        f"({vol:,.0f} vs {oi:,.0f} OI, ~${premium / 1e6:.1f}M): check news",
-                    )
+                    best = (premium, f"heavy ${row['strike']:g} {side} trading "
+                                     f"({vol:,.0f} vs {oi:,.0f} OI, ~${premium / 1e6:.1f}M): check news")
     return best[1] if best else None
 
 
@@ -286,14 +252,13 @@ def options_snapshot(tk, hist, calendar, spot, rate, today) -> dict:
     if not expiries:
         return {"options_status": "none"}
     dated = [(e, datetime.strptime(e, "%Y-%m-%d").date()) for e in expiries]
-    near = sorted(
-        ((e, d, (d - today).days) for e, d in dated if MIN_DTE <= (d - today).days <= MAX_DTE),
-        key=lambda x: abs(x[2] - TARGET_DTE),
-    )
-    back = sorted(
-        ((e, d, (d - today).days) for e, d in dated if BACK_MIN_DTE <= (d - today).days <= BACK_MAX_DTE),
-        key=lambda x: abs(x[2] - BACK_TARGET_DTE),
-    )
+    near = sorted(((e, d, (d - today).days) for e, d in dated
+                   if MIN_DTE <= (d - today).days <= MAX_DTE),
+                  key=lambda x: abs(x[2] - TARGET_DTE))
+
+    back = sorted(((e, (d - today).days) for e, d in dated
+                   if BACK_MIN_DTE <= (d - today).days <= BACK_MAX_DTE),
+                  key=lambda x: abs(x[1] - BACK_TARGET_DTE))
 
     for exp_str, exp_dt, dte in near[:3]:
         chain = with_retry(lambda: tk.option_chain(exp_str))
@@ -303,10 +268,9 @@ def options_snapshot(tk, hist, calendar, spot, rate, today) -> dict:
         if calls["openInterest"].fillna(0).sum() + puts["openInterest"].fillna(0).sum() < MIN_CHAIN_OI:
             continue
         c, p = quotes_by_strike(calls), quotes_by_strike(puts)
-        atm = [
-            k for k in c.keys() & p.keys()
-            if abs(k / spot - 1) <= 0.075 and max(c[k][1], p[k][1]) <= MAX_ATM_SPREAD
-        ]
+        atm = [k for k in c.keys() & p.keys()
+               if abs(k / spot - 1) <= 0.075
+               and max(c[k][1], p[k][1]) <= MAX_ATM_SPREAD]
         if not atm:
             continue
         k = min(atm, key=lambda x: abs(x - spot))
@@ -320,10 +284,8 @@ def options_snapshot(tk, hist, calendar, spot, rate, today) -> dict:
             continue
 
         skew = None
-        otm = [
-            s for s, q in p.items()
-            if 0.80 <= s / spot <= 0.95 and s < k and q[1] <= 0.5 and q[2] >= 10
-        ]
+        otm = [s for s, q in p.items()
+               if 0.80 <= s / spot <= 0.95 and s < k and q[1] <= 0.5 and q[2] >= 10]
         if otm:
             s = max(otm)  # closest to 95% moneyness
             put_iv = implied_vol(p[s][0], fwd, s, t, rate, False)
@@ -336,24 +298,22 @@ def options_snapshot(tk, hist, calendar, spot, rate, today) -> dict:
             fee = (rate - math.log(fwd / ex_div) / t) * 100
 
         term_slope = None
-        if back:
+        for back_exp, back_dte in back[:2]:
             try:
-                back_iv = _chain_atm_iv(tk, back[0][0], back[0][2], spot, rate)
-                if back_iv is not None:
-                    term_slope = (iv - back_iv) * 100
-            except Exception:
-                pass
+                back_iv = _chain_atm_iv(tk, back_exp, back_dte, spot, rate)
+            except Exception as exc:
+                print(f"[WARN] back-month chain {back_exp}: {exc}")
+                continue
+            if back_iv is not None:
+                term_slope = (iv - back_iv) * 100
+                break
 
         call_vol = calls["volume"].fillna(0).sum()
         put_vol = puts["volume"].fillna(0).sum()
         return {
-            "options_status": "ok",
-            "expiry_date": exp_dt,
-            "dte": dte,
-            "atm_iv_pct": rnd(iv * 100),
-            "iv_term_slope": rnd(term_slope),
-            "put_skew_pts": rnd(skew),
-            "borrow_fee_pct": rnd(fee),
+            "options_status": "ok", "expiry_date": exp_dt, "dte": dte,
+            "atm_iv_pct": rnd(iv * 100), "put_skew_pts": rnd(skew),
+            "borrow_fee_pct": rnd(fee), "iv_term_slope": rnd(term_slope),
             "put_call_vol_ratio": rnd(put_vol / call_vol)
             if call_vol > 0 and call_vol + put_vol >= 200 else None,
             "big_put_oi_strike": oi_wall(puts, spot * 0.75, spot),
@@ -376,51 +336,38 @@ def analyze(symbol, meta, bench, rate) -> Optional[dict]:
     row = dict.fromkeys(COLUMNS)
     row.update(meta, as_of=closes.index[-1].date(), spot=rnd(spot, 4))
 
-    if "Volume" in hist:
-        dollar_vol = (closes * hist["Volume"]).tail(20)
-        row["adv_20d_m"] = rnd(dollar_vol.mean() / 1e6)
-
-    if {"High", "Low"}.issubset(hist.columns) and len(hist) >= 15:
-        prev_c = closes.shift(1)
-        tr = pd.concat(
-            [
-                (hist["High"] - hist["Low"]).abs(),
-                (hist["High"] - prev_c).abs(),
-                (hist["Low"] - prev_c).abs(),
-            ],
-            axis=1,
-        ).max(axis=1)
-        atr14 = tr.tail(14).mean()
-        if spot > 0:
-            row["atr14_pct"] = rnd(atr14 / spot * 100)
-
+    # Volume and range use completed sessions; a half-day bar would understate both.
+    now = datetime.now(NY)
+    done = hist.iloc[:-1] if closes.index[-1].date() == today and now.hour < 16 else hist
+    row["adv_20d_m"] = rnd((done["Close"] * done["Volume"]).tail(20).mean() / 1e6)
+    prev = done["Close"].shift(1)
+    true_range = pd.concat([done["High"] - done["Low"], (done["High"] - prev).abs(),
+                            (done["Low"] - prev).abs()], axis=1).max(axis=1)
+    atr = true_range.tail(14).mean() / spot * 100
+    row["atr14_pct"] = rnd(atr)
+    row["stop_ref"] = rnd(spot * (1 - ATR_STOP_MULT * atr / 100)) if atr * ATR_STOP_MULT < 100 else None
     rets = (closes / closes.shift(1)).map(math.log).dropna()
+    row["_rets"] = rets.tail(120)  # not stored; used for overlap
     for n in (20, 60):
         row[f"hv{n}_pct"] = rnd(rets.tail(n).std() * math.sqrt(252) * 100)
-    sma50 = closes.tail(50).mean() if len(closes) >= 50 else None
-    sma200 = closes.tail(200).mean() if len(closes) >= 200 else None
-    if sma50 is not None:
-        row["pct_vs_50d"] = rnd((spot / sma50 - 1) * 100)
-    if sma200 is not None:
-        row["pct_vs_200d"] = rnd((spot / sma200 - 1) * 100)
-    row["trend_stack"] = bool(sma50 is not None and sma200 is not None and spot > sma50 > sma200)
+    for n in (50, 200):
+        if len(closes) >= n:
+            row[f"pct_vs_{n}d"] = rnd((spot / closes.tail(n).mean() - 1) * 100)
+    row["trend_stack"] = bool(len(closes) >= 200
+                              and spot > closes.tail(50).mean() > closes.tail(200).mean())
     row["pct_off_52w_high"] = rnd((spot / closes.tail(252).max() - 1) * 100)
-
     if len(closes) >= 127:
         # 6-month return skipping the latest month, minus the sector's.
         b = bench.reindex(closes.index, method="ffill")
         row["rel_strength_pct"] = rnd(
-            ((closes.iloc[-22] / closes.iloc[-127]) - (b.iloc[-22] / b.iloc[-127])) * 100
-        )
+            ((closes.iloc[-22] / closes.iloc[-127]) - (b.iloc[-22] / b.iloc[-127])) * 100)
 
     try:
         calendar = tk.calendar or {}
     except Exception:
         calendar = {}
-    upcoming = [
-        d for d in calendar.get("Earnings Date") or []
-        if isinstance(d, date) and d >= today
-    ]
+    upcoming = [d for d in calendar.get("Earnings Date") or []
+                if isinstance(d, date) and d >= today]
     row["next_earnings_date"] = min(upcoming) if upcoming else None
 
     try:
@@ -432,40 +379,36 @@ def analyze(symbol, meta, bench, rate) -> Optional[dict]:
 
 
 # ---------------------------------------------------------------- judgement
-def _conviction_score(r: dict) -> float:
-    """Composite 0-100 score combining trend, RS, proximity to highs, and options risk."""
-    score = 50.0
-    vs50 = r.get("pct_vs_50d")
-    vs200 = r.get("pct_vs_200d")
-    rs = r.get("rel_strength_pct")
-    off_high = r.get("pct_off_52w_high")
+def score_rows(rows: list) -> None:
+    """0-100 peer percentile of three trend measures, minus risk penalties.
 
-    if r.get("trend_stack"):
-        score += 12.0
-    if vs200 is not None:
-        score += clamp(vs200 * 0.4, -15.0, 15.0)
-    if vs50 is not None:
-        score += clamp(vs50 * 0.3, -8.0, 8.0)
-    if rs is not None:
-        score += clamp(rs * 0.6, -18.0, 18.0)
-    if off_high is not None:
-        # Reward names consolidating within 15% of 52-week highs
-        if off_high >= -15.0:
-            score += 6.0
-        elif off_high < -35.0:
-            score -= 8.0
+    Percentiles cannot pile up at a ceiling. Weights are unfitted.
+    """
+    cols = ["rel_strength_pct", "pct_vs_200d", "pct_off_52w_high"]
+    base = pd.DataFrame(rows, columns=cols).astype(float).rank(pct=True).mean(axis=1, skipna=False) * 100
+    for r, b in zip(rows, base):
+        if pd.isna(b):
+            continue  # too new to score
+        penalty = (20 * r["flag_borrow"] + 10 * r["flag_skew"]
+                   + 10 * (r["flag_rich_iv"] or r["flag_term"])
+                   + 8 * ((r["adv_20d_m"] or 0) < MIN_ADV_M))
+        r["score"], r["score_version"] = rnd(max(0.0, b - penalty), 1), SCORE_VERSION
 
-    # Options-market penalties (risk overlay can only penalize, never boost)
-    if r.get("flag_borrow"):
-        score -= 20.0
-    if r.get("flag_skew"):
-        score -= 10.0
-    if r.get("flag_rich_iv"):
-        score -= 10.0
-    if (r.get("adv_20d_m") or 0) < MIN_ADV_M:
-        score -= 8.0
 
-    return round(clamp(score, 0.0, 100.0), 1)
+def mark_overlap(rows: list) -> None:
+    """Point each buyable name at a higher-ranked one that moves almost the same."""
+    leaders = []
+    buyable = [r for r in rows if r["stance"] in ("CANDIDATE", "PRICE_ONLY")]
+    for r in sorted(buyable, key=lambda x: (STANCE_ORDER.index(x["stance"]), -(x["score"] or 0))):
+        for lead in leaders:
+            pair = pd.concat([r["_rets"], lead["_rets"]], axis=1, join="inner")
+            corr = pair.iloc[:, 0].corr(pair.iloc[:, 1]) if len(pair) >= 60 else 0
+            if corr >= CORR_GROUP:
+                r["moves_with"] = f"{lead['ticker']} ({corr:.2f})"
+                r["reasons"] += f"; moves with {r['moves_with']}: size the two as one position"
+                break
+        else:
+            leaders.append(r)
 
 
 def classify(rows: list, history: dict) -> None:
@@ -482,7 +425,7 @@ def classify(rows: list, history: dict) -> None:
         r["flag_borrow"] = confirmed or extreme
         if r["flag_borrow"]:
             level = median(fees) if confirmed else fee_now
-            flags.append(f"options imply ~{level:.0f}%/yr borrow cost: verify with broker")
+            flags.append(f"options imply ~{level:.0f}%/yr borrow cost: verify with your broker")
         elif fee_now is not None and fee_now >= BORROW_FLAG_PCT:
             notes.append(f"one reading implies ~{fee_now:.0f}% borrow cost (unconfirmed)")
 
@@ -499,18 +442,18 @@ def classify(rows: list, history: dict) -> None:
         days = (r["next_earnings_date"] - r["as_of"]).days if r["next_earnings_date"] else None
         hv = max(r["hv20_pct"] or 0, r["hv60_pct"] or 0)
         iv = r["atm_iv_pct"]
-        term_slope = r.get("iv_term_slope")
         earnings_inside = days is not None and r["dte"] is not None and days <= r["dte"]
+        r["flag_rich_iv"] = bool(iv and hv and iv / hv >= RICH_IV_RATIO and not earnings_inside)
+        if r["flag_rich_iv"]:
+            flags.append(f"IV {iv:.0f}% vs realised {hv:.0f}% with no known earnings before expiry: find out why")
 
-        rich_ratio = bool(iv and hv and iv / hv >= RICH_IV_RATIO and not earnings_inside)
-        inverted_term = bool(
-            term_slope is not None and term_slope >= TERM_INV_FLAG_PTS and not earnings_inside
-        )
-        r["flag_rich_iv"] = rich_ratio or inverted_term
-        if rich_ratio:
-            flags.append(f"IV {iv:.0f}% vs realised {hv:.0f}% with no earnings before expiry")
-        elif inverted_term:
-            flags.append(f"IV curve inverted (+{term_slope:.1f} pts front-vs-back) with no earnings: check catalyst")
+        slope = r["iv_term_slope"]
+        r["flag_term"] = bool(
+            iv and slope is not None and slope >= TERM_INV_FLAG_PTS
+            and iv >= TERM_INV_RATIO * (iv - slope) and not earnings_inside)
+        if r["flag_term"]:
+            flags.append(f"near-term IV {slope:.0f} pts above later months with no known "
+                         "earnings before expiry: check for a catalyst")
 
         # Size off whichever is larger: what options expect or what just happened.
         sigma = max(iv or 0, hv)
@@ -519,10 +462,7 @@ def classify(rows: list, history: dict) -> None:
             r["move_30d_pct"] = rnd(move)
             r["range_low_30d"] = rnd(max(0, r["spot"] * (1 - move / 100)))
             r["range_high_30d"] = rnd(r["spot"] * (1 + move / 100))
-            pos = RISK_BUDGET_PCT / move * 100
-            r["max_position_pct"] = rnd(min(MAX_POSITION_PCT, pos), 1)
-
-        r["score"] = _conviction_score(r)
+            r["max_position_pct"] = rnd(min(MAX_POSITION_PCT, RISK_BUDGET_PCT / move * 100), 1)
 
         vs200, rs = r["pct_vs_200d"], r["rel_strength_pct"]
         if vs200 is None or rs is None:
@@ -532,6 +472,8 @@ def classify(rows: list, history: dict) -> None:
             notes.append("below 200-day average and lagging sector")
         elif flags:
             stance = "CAUTION"
+        elif (r["adv_20d_m"] or 0) < MIN_ADV_M:
+            stance = "WATCH"
         elif not (vs200 > 0 and rs > 0):
             stance = "WATCH"
             notes.append("trend and sector-relative strength disagree")
@@ -542,14 +484,10 @@ def classify(rows: list, history: dict) -> None:
             notes.append(f"uptrend; no usable options read ({r['options_status']})")
         else:
             stance = "CANDIDATE"
-            notes.append(
-                "stacked uptrend, beating sector, clean options"
-                if r.get("trend_stack")
-                else "uptrend, beating sector, no options warning"
-            )
+            notes.append(("stacked " if r["trend_stack"] else "") + "uptrend, beating sector, no options warning")
 
-        if (r.get("adv_20d_m") or 0) < MIN_ADV_M:
-            notes.append(f"low liquidity (~${r.get('adv_20d_m') or 0:.1f}M/d)")
+        if (r["adv_20d_m"] or 0) < MIN_ADV_M:
+            notes.append(f"thinly traded (~${r['adv_20d_m'] or 0:.1f}M/day)")
         if days is not None and days <= 30:
             notes.append(f"earnings in {days}d")
         elif days is None:
@@ -559,6 +497,8 @@ def classify(rows: list, history: dict) -> None:
         if r["unusual_activity"]:
             notes.append(r["unusual_activity"])
         r["stance"], r["reasons"] = stance, "; ".join(flags + notes)
+    score_rows(rows)
+    mark_overlap(rows)
 
 
 # ---------------------------------------------------------------- database
@@ -581,18 +521,15 @@ def load_universe(conn) -> list:
 
 def ensure_table(conn) -> None:
     cols = ", ".join(f"{n} {t}" for n, t in COLUMNS.items())
-    conn.execute(
-        f"CREATE TABLE IF NOT EXISTS {TABLE} ({cols}, "
-        "scanned_at timestamptz, PRIMARY KEY (ticker, as_of))"
-    )
-    for n, t in COLUMNS.items():
-        conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS {n} {t}")
+    conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE} ({cols}, "
+                 "scanned_at timestamptz, PRIMARY KEY (ticker, as_of))")
+    for name, kind in COLUMNS.items():  # migrate tables from older versions
+        conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS {name} {kind}")
     conn.execute(
         f"CREATE OR REPLACE VIEW {TABLE}_latest AS "
         f"SELECT DISTINCT ON (ticker) * FROM {TABLE} "
         f"WHERE as_of >= (SELECT max(as_of) FROM {TABLE}) - 4 "
-        "ORDER BY ticker, as_of DESC"
-    )
+        "ORDER BY ticker, as_of DESC")
 
 
 def load_history(conn) -> dict:
@@ -615,6 +552,7 @@ def save(conn, rows: list) -> None:
         f"INSERT INTO {TABLE} AS t ({', '.join(names)}, scanned_at) "
         f"VALUES ({', '.join(f'%({n})s' for n in names)}, now()) "
         f"ON CONFLICT (ticker, as_of) DO UPDATE SET {updates} "
+        # An after-hours rerun must not overwrite a good intraday options read.
         "WHERE EXCLUDED.options_status = 'ok' OR t.options_status <> 'ok'"
     )
     with conn.transaction(), conn.cursor() as cur:
@@ -633,15 +571,8 @@ def scan(conn, dry_run: bool) -> int:
             skipped.append(raw)
         elif symbol not in seen:
             seen.add(symbol)
-            universe.append((
-                symbol,
-                {
-                    "ticker": symbol,
-                    "company_name": name,
-                    "sub_sector": sub,
-                    "key_materials": mats[:140],
-                },
-            ))
+            universe.append((symbol, {"ticker": symbol, "company_name": name,
+                                      "sub_sector": sub, "key_materials": mats[:140]}))
     if skipped:
         print(f"Skipped as non-US or unrecognised: {', '.join(skipped)}")
     if not universe:
@@ -656,10 +587,8 @@ def scan(conn, dry_run: bool) -> int:
             row = analyze(symbol, meta, bench, rate)
             if row:
                 rows.append(row)
-            print(
-                f"[{i}/{len(universe)}] {symbol}: "
-                f"{row['options_status'] if row else 'skipped (short or stale history)'}"
-            )
+            print(f"[{i}/{len(universe)}] {symbol}: "
+                  f"{row['options_status'] if row else 'skipped (short or stale history)'}")
         except Exception as exc:
             print(f"[{i}/{len(universe)}] {symbol}: FAILED {exc}")
         time.sleep(0.5)
@@ -675,20 +604,16 @@ def scan(conn, dry_run: bool) -> int:
 
     df = pd.DataFrame(rows, columns=list(COLUMNS))
     df["_order"] = df["stance"].map(STANCE_ORDER.index)
-    df = df.sort_values(["_order", "score", "rel_strength_pct"], ascending=[True, False, False]).drop(columns="_order")
+    df = df.sort_values(["_order", "score"], ascending=[True, False]).drop(columns="_order")
     path = f"shortlist_{datetime.now(NY):%Y-%m-%d_%H%M}.csv"
     df.to_csv(path, index=False)
 
-    print(
-        f"\n{'TICKER':<7}{'STANCE':<15}{'SCORE':>6}{'PRICE':>9}{'vs SECT':>9}{'30d ±':>7}{'MAX POS':>9}  WHY"
-    )
+    print(f"\n{'TICKER':<7}{'STANCE':<15}{'SCORE':>6}{'PRICE':>9}{'vs SECT':>9}{'30d ±':>7}{'MAX POS':>9}{'STOP REF':>10}  WHY")
     for r in df.astype(object).where(df.notna(), None).to_dict("records"):
         num = lambda v, f: "-" if v is None else format(v, f)
-        print(
-            f"{r['ticker']:<7}{r['stance']:<15}{num(r['score'], '.1f'):>6}"
-            f"{r['spot']:>9.2f}{num(r['rel_strength_pct'], '+.0f'):>8}%"
-            f"{num(r['move_30d_pct'], '.0f'):>6}%{num(r['max_position_pct'], '.1f'):>8}%  {r['reasons']}"
-        )
+        print(f"{r['ticker']:<7}{r['stance']:<15}{num(r['score'], '.0f'):>6}{r['spot']:>9.2f}"
+              f"{num(r['rel_strength_pct'], '+.0f'):>8}%{num(r['move_30d_pct'], '.0f'):>6}%"
+              f"{num(r['max_position_pct'], '.1f'):>8}%{num(r['stop_ref'], '.2f'):>10}  {r['reasons']}")
 
     coverage = len(rows) / len(universe)
     ok = sum(r["options_status"] == "ok" for r in rows)
@@ -700,18 +625,16 @@ def scan(conn, dry_run: bool) -> int:
 
 
 def evaluate(conn, hold: int = 21) -> int:
-    """Forward return minus benchmark, by stance, flag, and score quartile."""
+    """Forward return minus benchmark by label, flag and score; one reading per ticker per month."""
     if conn.execute("SELECT to_regclass(%s)", (TABLE,)).fetchone()[0] is None:
         print("No history yet.")
         return 0
+    ensure_table(conn)  # older tables lack the newer columns
     recs = conn.execute(
-        f"SELECT ticker, as_of, stance, score, flag_borrow, flag_skew, flag_rich_iv "
-        f"FROM {TABLE} ORDER BY ticker, as_of"
-    ).fetchall()
-    df = pd.DataFrame(
-        recs,
-        columns=["ticker", "as_of", "stance", "score", "borrow", "skew", "rich_iv"],
-    )
+        f"SELECT ticker, as_of, stance, flag_borrow, flag_skew, flag_rich_iv, "
+        f"flag_term, CASE WHEN score_version = {SCORE_VERSION} THEN score END "
+        f"FROM {TABLE} ORDER BY ticker, as_of").fetchall()
+    df = pd.DataFrame(recs, columns=["ticker", "as_of", "stance", "borrow", "skew", "rich_iv", "term", "score"])
     if df.empty:
         print("No history yet.")
         return 0
@@ -727,6 +650,7 @@ def evaluate(conn, hold: int = 21) -> int:
             print(f"[WARN] {ticker}: {exc} (dropping it flatters results if delisted)")
             continue
         for rec in group.to_dict("records"):
+            # Enter at the next session's close to avoid look-ahead.
             i = closes.index.searchsorted(pd.Timestamp(rec["as_of"]), side="right")
             if i + hold >= len(closes):
                 continue
@@ -738,24 +662,28 @@ def evaluate(conn, hold: int = 21) -> int:
         return 0
 
     out = pd.DataFrame(results)
-    summary = lambda s: s.agg(
-        n="size", mean="mean", median="median", beat_rate=lambda x: (x > 0).mean() * 100
-    ).round(2)
+    summary = lambda s: s.agg(n="size", mean="mean", median="median",
+                              beat_rate=lambda x: (x > 0).mean() * 100).round(2)
     print(f"{hold}-day return minus {BENCHMARK} (%), {out['month'].nunique()} month(s)\n")
     print(summary(out.groupby("stance")["excess_pct"]).to_string())
+    scored = out.dropna(subset=["score"]).copy()
+    scored = scored[scored.groupby("month")["score"].transform("size") >= 10]
+    if not scored.empty:
+        # Rank inside each month so market regimes are not mixed together.
+        pctile = scored.groupby("month")["score"].rank(pct=True)
+        scored["quartile"] = pd.cut(pctile, [0, .25, .5, .75, 1], labels=["Q1 low", "Q2", "Q3", "Q4 high"])
+        print("\nby score quartile")
+        print(summary(scored.groupby("quartile", observed=True)["excess_pct"]).to_string())
+        ic = pd.Series([g["score"].rank().corr(g["excess_pct"].rank())
+                        for _, g in scored.groupby("month")])
+        print(f"mean monthly rank correlation, score vs return: {ic.mean():+.3f} "
+              f"({len(ic)} month(s), positive in {(ic > 0).sum()})")
 
-    if out["score"].notna().sum() >= 20:
-        out["score_q"] = pd.qcut(out["score"], 4, labels=["Q1 (low)", "Q2", "Q3", "Q4 (high)"], duplicates="drop")
-        print("\nby composite score quartile:")
-        print(summary(out.groupby("score_q", observed=False)["excess_pct"]).to_string())
-
-    for flag in ("borrow", "skew", "rich_iv"):
+    for flag in ("borrow", "skew", "rich_iv", "term"):
         print(f"\nflag: {flag}")
         print(summary(out.groupby(flag)["excess_pct"]).to_string())
-    print(
-        "\nStocks in one sector move together, so n overstates the evidence. "
-        "Treat under 12 months as anecdote."
-    )
+    print("\nStocks in one sector move together, so n overstates the evidence. "
+          "Treat under 12 months as anecdote.")
     return 0
 
 
