@@ -29,8 +29,8 @@ interface Row {
   options_status: "ok" | "thin" | "none" | "error";
   atm_iv_pct: number | null;
   move_30d_pct: number | null;
-  range_low_30d: number | null;
-  range_high_30d: number | null;
+  floor_30d: number | null;
+  ceiling_30d: number | null;
   put_skew_pts: number | null;
   skew_pctile: number | null;
   borrow_fee_pct: number | null;
@@ -97,7 +97,7 @@ async function EquityTable() {
       SELECT ticker, company_name, sub_sector, key_materials, stance, reasons, spot,
              pct_vs_50d, pct_vs_200d, pct_off_52w_high, rel_strength_pct,
              hv20_pct, hv60_pct, options_status, atm_iv_pct, move_30d_pct,
-             range_low_30d, range_high_30d, put_skew_pts, skew_pctile,
+             floor_30d, ceiling_30d, put_skew_pts, skew_pctile,
              borrow_fee_pct, put_call_vol_ratio, big_put_oi_strike,
              big_call_oi_strike, max_position_pct, flag_borrow, flag_skew,
              flag_rich_iv, scanned_at, score, adv_20d_m, stop_ref,
@@ -218,10 +218,15 @@ async function EquityTable() {
                   </td>
 
                   <td className="px-4 py-3 font-mono whitespace-nowrap">
-                    <div className="font-semibold text-slate-100">
-                      {usd(r.range_low_30d)} to {usd(r.range_high_30d)}
+                    <div className="font-semibold text-rose-300">
+                      Floor {usd(r.floor_30d)}
+                      {r.floor_30d != null && ` (${pct((r.floor_30d / r.spot - 1) * 100)})`}
                     </div>
-                    <div className="text-slate-400">±{num(r.move_30d_pct, "%")}</div>
+                    <div className="font-semibold text-emerald-300">
+                      Ceiling {usd(r.ceiling_30d)}
+                      {r.ceiling_30d != null && ` (${pct((r.ceiling_30d / r.spot - 1) * 100)})`}
+                    </div>
+                    <div className="text-slate-400">Typical move ±{num(r.move_30d_pct, "%")}</div>
                     <div className="text-slate-200">
                       Max size {r.max_position_pct == null ? "—" : `${r.max_position_pct}%`}
                     </div>
@@ -284,7 +289,9 @@ async function EquityTable() {
 
       <p className="mt-4 max-w-prose text-[11px] text-slate-400">
         “Research” means worth investigating, not a buy signal. Valuation, debt and material
-        prices are not assessed. Score (0 to 100) ranks trend strength against the other stocks
+        prices are not assessed. Floor and ceiling are 30-day estimates with roughly a 1-in-10
+        chance each of finishing beyond them; dipping past one along the way is more likely, and
+        neither is a support or resistance level. Score (0 to 100) ranks trend strength against the other stocks
         in that scan, less risk penalties. Stop ref. is a volatility-based reference price; a
         gap can jump past it. Max size follows the scanner’s risk settings and applies per
         stock, not to your whole materials exposure.
