@@ -29,14 +29,19 @@ interface Row {
   options_status: "ok" | "thin" | "none" | "error";
   atm_iv_pct: number | null;
   move_30d_pct: number | null;
-  floor_30d: number | null;
-  ceiling_30d: number | null;
+  floor_strike: number | null;
+  floor_strength_pct: number | null;
+  ceiling_strength_pct: number | null;
+  net_gex_m: number | null;
+  pos_gex_strike: number | null;
+  neg_gex_strike: number | null;
+  gamma_flip: number | null;
+  gex_profile: [number, number][] | null;
+  ceiling_strike: number | null;
   put_skew_pts: number | null;
   skew_pctile: number | null;
   borrow_fee_pct: number | null;
   put_call_vol_ratio: number | null;
-  big_put_oi_strike: number | null;
-  big_call_oi_strike: number | null;
   max_position_pct: number | null;
   flag_borrow: boolean | null;
   flag_skew: boolean | null;
@@ -80,6 +85,42 @@ const trendTone = (n: number | null) =>
 const daysBetween = (from: string, to: string) =>
   Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000);
 
+function Gex({ r }: { r: Row }) {
+  if (r.net_gex_m == null) return <div className="text-slate-500">—</div>;
+  const bars = r.gex_profile ?? [];
+  const max = Math.max(...bars.map(([, v]) => Math.abs(v)), 0.001);
+  return (
+    <div className="w-52">
+      <div className={`font-semibold ${trendTone(r.net_gex_m)}`}>
+        {r.net_gex_m >= 0 ? "Positive" : "Negative"} {r.net_gex_m >= 0 ? "+" : "-"}$
+        {Math.abs(r.net_gex_m).toFixed(2)}M per 1%
+      </div>
+      <div className="text-slate-400">Flip {usd(r.gamma_flip)}</div>
+      <div className="text-emerald-300">Top positive {usd(r.pos_gex_strike)}</div>
+      <div className="text-rose-300">Top negative {usd(r.neg_gex_strike)}</div>
+      {r.pos_gex_strike != null && r.neg_gex_strike != null && (
+        <div className="text-slate-400">
+          Spread {usd(Math.abs(r.pos_gex_strike - r.neg_gex_strike))}
+        </div>
+      )}
+      <ul className="mt-1" aria-label="Net gamma exposure by strike, in millions">
+        {bars.map(([strike, v]) => (
+          <li key={strike} className="flex items-center gap-1 text-[10px]" title={`$${v}M`}>
+            <span className="w-10 text-right text-slate-400">{strike}</span>
+            <span className="flex w-20 justify-end">
+              {v < 0 && <span className="h-2 bg-rose-400" style={{ width: `${(-v / max) * 100}%` }} />}
+            </span>
+            <span className="flex w-20 border-l border-slate-600">
+              {v > 0 && <span className="h-2 bg-emerald-400" style={{ width: `${(v / max) * 100}%` }} />}
+            </span>
+            <span className="sr-only">{v} million</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function Notice({ children }: { children: React.ReactNode }) {
   return (
     <p className={`mb-4 rounded-lg border px-4 py-3 text-xs ${AMBER}`}>{children}</p>
@@ -97,9 +138,9 @@ async function EquityTable() {
       SELECT ticker, company_name, sub_sector, key_materials, stance, reasons, spot,
              pct_vs_50d, pct_vs_200d, pct_off_52w_high, rel_strength_pct,
              hv20_pct, hv60_pct, options_status, atm_iv_pct, move_30d_pct,
-             floor_30d, ceiling_30d, put_skew_pts, skew_pctile,
-             borrow_fee_pct, put_call_vol_ratio, big_put_oi_strike,
-             big_call_oi_strike, max_position_pct, flag_borrow, flag_skew,
+             floor_strike, ceiling_strike, floor_strength_pct, ceiling_strength_pct,
+             net_gex_m, pos_gex_strike, neg_gex_strike, gamma_flip, gex_profile, put_skew_pts, skew_pctile,
+             borrow_fee_pct, put_call_vol_ratio, max_position_pct, flag_borrow, flag_skew,
              flag_rich_iv, scanned_at, score, adv_20d_m, stop_ref,
              iv_term_slope, flag_term,
              as_of::text AS as_of,
@@ -163,7 +204,7 @@ async function EquityTable() {
         <table className="min-w-full divide-y divide-slate-800 text-xs">
           <thead className="bg-[#0b101b] text-left text-[11px] text-slate-400">
             <tr>
-              {["Stock", "Verdict", "Trend", "Next 30 days", "Options read", "Why"].map((h) => (
+              {["Stock", "Verdict", "Trend", "Levels and sizing", "Gamma exposure", "Options read", "Why"].map((h) => (
                 <th key={h} scope="col" className="px-4 py-3 font-medium">{h}</th>
               ))}
             </tr>
@@ -219,14 +260,17 @@ async function EquityTable() {
 
                   <td className="px-4 py-3 font-mono whitespace-nowrap">
                     <div className="font-semibold text-rose-300">
-                      Floor {usd(r.floor_30d)}
-                      {r.floor_30d != null && ` (${pct((r.floor_30d / r.spot - 1) * 100)})`}
+                      Floor {usd(r.floor_strike)}
+                      {r.floor_strike != null && ` (${pct((r.floor_strike / r.spot - 1) * 100)})`}
                     </div>
                     <div className="font-semibold text-emerald-300">
-                      Ceiling {usd(r.ceiling_30d)}
-                      {r.ceiling_30d != null && ` (${pct((r.ceiling_30d / r.spot - 1) * 100)})`}
+                      Ceiling {usd(r.ceiling_strike)}
+                      {r.ceiling_strike != null && ` (${pct((r.ceiling_strike / r.spot - 1) * 100)})`}
                     </div>
-                    <div className="text-slate-400">Typical move ±{num(r.move_30d_pct, "%")}</div>
+                    <div className="text-slate-400">
+                      Strength {num(r.floor_strength_pct, "%")} / {num(r.ceiling_strength_pct, "%")}
+                    </div>
+                    <div className="text-slate-400">Typical 30d move ±{num(r.move_30d_pct, "%")}</div>
                     <div className="text-slate-200">
                       Max size {r.max_position_pct == null ? "—" : `${r.max_position_pct}%`}
                     </div>
@@ -236,6 +280,10 @@ async function EquityTable() {
                         ? "Earnings date unknown"
                         : `Earnings in ${toEarnings}d`}
                     </div>
+                  </td>
+
+                  <td className="px-4 py-3 font-mono whitespace-nowrap">
+                    <Gex r={r} />
                   </td>
 
                   <td className="px-4 py-3 font-mono whitespace-nowrap text-slate-300">
@@ -262,11 +310,6 @@ async function EquityTable() {
                         <div className="text-slate-400">
                           Put/call {r.put_call_vol_ratio?.toFixed(2) ?? "—"}
                         </div>
-                        {(r.big_put_oi_strike != null || r.big_call_oi_strike != null) && (
-                          <div className="text-slate-400">
-                            Big OI: put {usd(r.big_put_oi_strike)}, call {usd(r.big_call_oi_strike)}
-                          </div>
-                        )}
                       </>
                     )}
                   </td>
@@ -289,9 +332,9 @@ async function EquityTable() {
 
       <p className="mt-4 max-w-prose text-[11px] text-slate-400">
         “Research” means worth investigating, not a buy signal. Valuation, debt and material
-        prices are not assessed. Floor and ceiling are 30-day estimates with roughly a 1-in-10
-        chance each of finishing beyond them; dipping past one along the way is more likely, and
-        neither is a support or resistance level. Score (0 to 100) ranks trend strength against the other stocks
+        prices are not assessed. Floor and ceiling are the put and call
+        strikes carrying the most gamma; strength is that strike’s share of its side. Gamma exposure
+        assumes dealers are long calls and short puts, which public data cannot confirm. Score (0 to 100) ranks trend strength against the other stocks
         in that scan, less risk penalties. Stop ref. is a volatility-based reference price; a
         gap can jump past it. Max size follows the scanner’s risk settings and applies per
         stock, not to your whole materials exposure.
