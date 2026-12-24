@@ -384,6 +384,7 @@ const supplyChain: SupplyChainRow[] = rawSupplyChain.map((r) => ({
       business_unit: row.business_unit ?? null,
       performance_spec: row.performance_spec ?? null,
       end_demand: row.end_demand ?? null,
+      target_product: row.target_product ?? null,
       source_section: row.source_section ?? null,
       source_quote: row.source_quote,
       confidence: row.confidence ?? null,
