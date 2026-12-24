@@ -7,6 +7,17 @@ type Stance =
   | "CANDIDATE" | "PRICE_ONLY" | "WAIT_EARNINGS" | "WATCH"
   | "CAUTION" | "TOO_NEW" | "AVOID_TREND";
 
+interface Analytics {
+  iv30?: number | null; iv90?: number | null; term?: number | null;
+  rv_fcst?: number | null; vrp?: number | null; rr25?: number | null; fly25?: number | null;
+  iv30_pctile?: number; rr25_pctile?: number;
+  event_move?: number | null; past_move?: number | null; earnings_dte?: number | null;
+  p_below_stop?: number | null; horizon?: number; quality?: "A" | "B" | "C";
+  call_oi_chg?: number; put_oi_chg?: number;
+  hedge?: { dte: number; put: number; put_cost_pct: number; call?: number; collar_cost_pct?: number } | null;
+  smile?: [number, number][]; curve?: [number, number][];
+}
+
 interface Row {
   ticker: string;
   company_name: string;
@@ -49,6 +60,7 @@ interface Row {
   as_of: string;
   next_earnings_date: string | null;
   scanned_at: string | Date;
+  analytics: Analytics | null;
 }
 
 const GREEN = "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
@@ -121,6 +133,79 @@ function Gex({ r }: { r: Row }) {
   );
 }
 
+const n = (v: number | null | undefined, unit = "", digits = 0) =>
+  v == null ? "—" : `${v.toFixed(digits)}${unit}`;
+const signed = (v: number | null | undefined, unit = "") =>
+  v == null ? "—" : `${v > 0 ? "+" : ""}${v.toFixed(1)}${unit}`;
+
+function Line({ points, label }: { points?: [number, number][]; label: string }) {
+  if (!points || points.length < 2) return null;
+  const xs = points.map((p) => p[0]);
+  const ys = points.map((p) => p[1]);
+  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  const path = points
+    .map(([x, y]) => `${((x - x0) / (x1 - x0 || 1)) * 196 + 2},${46 - ((y - y0) / (y1 - y0 || 1)) * 42}`)
+    .join(" ");
+  return (
+    <figure className="mt-2">
+      <figcaption className="text-slate-400">
+        {label}, {y0.toFixed(0)}% to {y1.toFixed(0)}%
+      </figcaption>
+      <svg viewBox="0 0 200 48" className="h-12 w-52 text-sky-400" role="img" aria-label={label}>
+        <polyline points={path} fill="none" stroke="currentColor" strokeWidth="1.5" />
+      </svg>
+    </figure>
+  );
+}
+
+function OptionsPanel({ a }: { a: Analytics | null }) {
+  if (!a || a.iv30 === undefined) return <div className="text-slate-500">No surface data</div>;
+  const rows: [string, string, string][] = [
+    ["30-day IV", `${n(a.iv30, "%")}${a.iv30_pctile == null ? "" : `, pctile ${a.iv30_pctile}`}`,
+      "Expected annualised volatility at a fixed 30-day horizon; percentile is against this stock’s past year"],
+    ["vs forecast", `${n(a.rv_fcst, "%")} (${signed(a.vrp, " pts")})`,
+      "Forecast from recent price ranges; positive gap means options cost more than the forecast"],
+    ["30 minus 90 day", signed(a.term, " pts"), "Positive means near-term stress"],
+    ["25-delta skew", `${signed(a.rr25, " pts")}${a.rr25_pctile == null ? "" : `, pctile ${a.rr25_pctile}`}`,
+      "Put IV minus call IV; higher means downside protection is in more demand"],
+    ["Wing premium", signed(a.fly25, " pts"), "Extra cost of large moves in either direction"],
+    ["Earnings jump", a.earnings_dte == null ? "—" : `±${n(a.event_move, "%")}, usual ±${n(a.past_move, "%")}`,
+      "Priced one-standard-deviation jump, then the median absolute past reaction"],
+    ["Below stop", `${n(a.p_below_stop, "%")} in ${n(a.horizon, "d")}`,
+      "Market-priced chance of finishing below the stop reference; not a real-world probability"],
+    ["Open interest", `calls ${signed(a.call_oi_chg, "%")}, puts ${signed(a.put_oi_chg, "%")}`,
+      "Change since the previous scan of the same expiries"],
+  ];
+  const h = a.hedge;
+  return (
+    <div className="mt-2 w-60 whitespace-normal border-t border-slate-800 pt-2 text-[11px]">
+      <dl>
+        {rows.map(([label, value, help]) => (
+          <div key={label} className="flex justify-between gap-2" title={help}>
+            <dt className="text-slate-400">{label}</dt>
+            <dd className="text-right text-slate-100">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {h && (
+        <p className="mt-1 text-slate-300">
+          {h.dte}-day ${h.put} put costs {n(h.put_cost_pct, "%", 1)} of the share price.
+          {h.collar_cost_pct != null &&
+            ` Selling the $${h.call} call makes it a collar at ${n(h.collar_cost_pct, "%", 1)} net, and caps gains there.`}
+        </p>
+      )}
+      <p className={a.quality === "C" ? "text-amber-300" : "text-slate-400"}>
+        Quote quality {a.quality ?? "—"}
+      </p>
+      <details>
+        <summary className="cursor-pointer text-sky-400">Volatility curves</summary>
+        <Line points={a.smile} label="IV by strike, low to high" />
+        <Line points={a.curve} label="IV by expiry, near to far" />
+      </details>
+    </div>
+  );
+}
+
 function Notice({ children }: { children: React.ReactNode }) {
   return (
     <p className={`mb-4 rounded-lg border px-4 py-3 text-xs ${AMBER}`}>{children}</p>
@@ -142,7 +227,7 @@ async function EquityTable() {
              net_gex_m, pos_gex_strike, neg_gex_strike, gamma_flip, gex_profile, put_skew_pts, skew_pctile,
              borrow_fee_pct, put_call_vol_ratio, max_position_pct, flag_borrow, flag_skew,
              flag_rich_iv, scanned_at, score, adv_20d_m, stop_ref,
-             iv_term_slope, flag_term,
+             iv_term_slope, flag_term, analytics,
              as_of::text AS as_of,
              next_earnings_date::text AS next_earnings_date
       FROM equity_option_overlay_latest
@@ -312,6 +397,7 @@ async function EquityTable() {
                         </div>
                       </>
                     )}
+                    <OptionsPanel a={r.analytics} />
                   </td>
 
                   <td className="min-w-[260px] max-w-sm px-4 py-3">
