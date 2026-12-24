@@ -433,7 +433,7 @@ def fetch_target_products(
                   WHERE c.ticker = l.ticker
                     AND c.role = 'consumes'
                     AND LOWER(COALESCE(c.target_product, '')) LIKE
-                        '%' || LOWER(COALESCE(NULLIF(TRIM(l.product_name), ''), m.canonical_name)) || '%'
+                        '%%' || LOWER(COALESCE(NULLIF(TRIM(l.product_name), ''), m.canonical_name)) || '%%'
               )
             ORDER BY l.ticker, prod_name
             LIMIT %s;
