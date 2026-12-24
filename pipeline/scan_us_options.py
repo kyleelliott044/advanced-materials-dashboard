@@ -5,9 +5,9 @@ is worth researching.
 Options prices can only hold a name back (borrow cost, downside-protection
 price, unexplained volatility, inverted term structure) and size the position. No output is a buy signal.
 
-    python us_materials_scanner.py              # scan, store, write CSV
-    python us_materials_scanner.py --dry-run    # scan and CSV, no DB writes
-    python us_materials_scanner.py evaluate     # did the labels and score work?
+    python scan_us_options.py              # scan, store, write CSV
+    python scan_us_options.py --dry-run    # scan and CSV, no DB writes
+    python scan_us_options.py evaluate     # did the labels and score work?
 
 Best run on trading days around 15:30 New York time: free option quotes are
 unusable when the market is closed.
@@ -23,10 +23,11 @@ import re
 import sys
 import time
 from datetime import date, datetime, timedelta
-from statistics import median
+from statistics import NormalDist, median
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 import psycopg
 import yfinance as yf
@@ -79,7 +80,7 @@ COLUMNS = {
     "floor_strike": "double precision", "floor_strength_pct": "double precision", "ceiling_strike": "double precision", "ceiling_strength_pct": "double precision",
     "net_gex_m": "double precision", "pos_gex_strike": "double precision",
     "neg_gex_strike": "double precision", "gamma_flip": "double precision",
-    "gex_profile": "jsonb",
+    "gex_profile": "jsonb", "analytics": "jsonb",
     "put_skew_pts": "double precision", "skew_pctile": "double precision",
     "borrow_fee_pct": "double precision", "put_call_vol_ratio": "double precision",
      
@@ -389,6 +390,277 @@ def options_snapshot(tk, hist, calendar, spot, rate, today) -> dict:
     return {"options_status": "thin"}
 
 
+# ---------------------------------------------------------------- volatility surface
+# Thresholds and blend weights are unfitted judgment calls: test them with `evaluate`.
+N = NormalDist()
+RICH_PCTILE, RICH_RATIO, BIG_EVENT_RATIO = 90, 1.35, 1.5
+
+
+def _f(x, d=2):
+    return None if x is None or not math.isfinite(x) else round(float(x), d)
+
+
+def yang_zhang(h: pd.DataFrame, n: int):
+    """Annualised volatility (%) using overnight gaps and intraday range."""
+    x = h[["Open", "High", "Low", "Close"]].tail(n + 1)
+    x = x[(x > 0).all(axis=1)]
+    if len(x) < n + 1:
+        return None
+    o = np.log(x.Open / x.Close.shift()).iloc[1:]
+    y = x.iloc[1:]
+    u, d, c = np.log(y.High / y.Open), np.log(y.Low / y.Open), np.log(y.Close / y.Open)
+    k = 0.34 / (1.34 + (n + 1) / (n - 1))
+    var = o.var() + k * c.var() + (1 - k) * (u * (u - c) + d * (d - c)).mean()
+    return math.sqrt(var * 252) * 100
+
+
+def rv_forecast(h):
+    """Blend of short, medium and long realised volatility (mean reversion)."""
+    parts = [(w, v) for n, w in ((10, .3), (42, .4), (252, .3)) if (v := yang_zhang(h, n))]
+    return sum(w * v for w, v in parts) / sum(w for w, _ in parts) if parts else None
+
+
+def build_slice(chain, spot, rate, dte, implied_vol):
+    """One expiry: parity forward plus an out-of-the-money smile."""
+    def quotes(df):
+        out = {}
+        for r in df.to_dict("records"):
+            b, a = r.get("bid") or 0, r.get("ask") or 0
+            if b > 0 and a >= b and (a + b) / 2 >= 0.05:
+                oi = r.get("openInterest")
+                out[float(r["strike"])] = (float(b), float(a), 0 if pd.isna(oi) else float(oi))
+        return out
+
+    c, p, t = quotes(chain.calls), quotes(chain.puts), dte / 365
+    near = sorted((k for k in c.keys() & p.keys() if abs(k / spot - 1) <= .08), key=lambda k: abs(k - spot))[:3]
+    if not near:
+        return None
+    # Median of several strikes, so one bad quote cannot move the forward.
+    fwd = median(k + (sum(c[k][:2]) - sum(p[k][:2])) / 2 * math.exp(rate * t) for k in near)
+    if not .8 <= fwd / spot <= 1.15:
+        return None
+    pts = []
+    for is_call, side in ((False, p), (True, c)):
+        for k, (b, a, oi) in side.items():
+            mid = (a + b) / 2
+            spread = (a - b) / mid
+            if (k >= fwd) != is_call or spread > .6 or oi < 5 or not .6 <= k / fwd <= 1.5:
+                continue
+            iv = implied_vol(mid, fwd, k, t, rate, is_call)
+            if iv:
+                delta = N.cdf((math.log(fwd / k) + iv * iv * t / 2) / (iv * math.sqrt(t)))
+                pts.append((k, iv, delta, spread))
+    if len(pts) < 3:
+        return None
+    return {"dte": dte, "t": t, "fwd": fwd, "pts": sorted(pts), "c": c, "p": p}
+
+
+def _interp(x, xs, ys):
+    """Linear interpolation that refuses to extrapolate."""
+    if len(xs) < 2 or not min(xs) <= x <= max(xs):
+        return None
+    order = np.argsort(xs)
+    return float(np.interp(x, np.array(xs)[order], np.array(ys)[order]))
+
+
+def iv_at_strike(s, k):
+    return _interp(k, [q[0] for q in s["pts"]], [q[1] for q in s["pts"]])
+
+
+def iv_at_delta(s, delta):
+    return _interp(delta, [q[2] for q in s["pts"]], [q[1] for q in s["pts"]])
+
+
+def constant_maturity(slices, days):
+    """ATM IV at a fixed horizon, interpolated in total variance."""
+    pts = [(s["dte"], iv) for s in slices if (iv := iv_at_strike(s, s["fwd"]))]
+    w = _interp(days, [d for d, _ in pts], [v * v * d for d, v in pts])
+    if w:
+        return math.sqrt(w / days) * 100
+    close = [v for d, v in pts if abs(d - days) <= 7]
+    return close[0] * 100 if close else None
+
+
+def event_move(slices, earnings_dte):
+    """Split two post-earnings expiries into everyday volatility and one jump (1 sd, %)."""
+    if earnings_dte is None:
+        return None
+    after = [(s["t"], iv) for s in slices
+             if s["dte"] > earnings_dte and (iv := iv_at_strike(s, s["fwd"]))][:2]
+    if len(after) < 2:
+        return None
+    (t1, v1), (t2, v2) = after
+    daily = (v2 * v2 * t2 - v1 * v1 * t1) / (t2 - t1)
+    jump = v1 * v1 * t1 - daily * t1
+    return math.sqrt(jump) * 100 if daily > 0 and jump > 0 else None
+
+
+def past_earnings_move(tk, closes):
+    """Median absolute one-session reaction to recent reports (%)."""
+    try:
+        stamps = tk.get_earnings_dates(limit=16).index
+    except Exception as exc:
+        print(f"[WARN] earnings history: {exc}")
+        return None
+    moves = []
+    for ts in stamps:
+        day = pd.Timestamp(ts.date())
+        # After-close reports react next session; earlier ones the same day.
+        i = closes.index.searchsorted(day, side="right" if ts.hour >= 12 else "left")
+        if 0 < i < len(closes) and day < closes.index[-1]:
+            moves.append(abs(closes.iloc[i] / closes.iloc[i - 1] - 1) * 100)
+    return median(moves[:12]) if len(moves) >= 4 else None
+
+
+def prob_below(s, level):
+    """Market-priced (risk-neutral) chance of finishing below level, including skew slope."""
+    iv, h = iv_at_strike(s, level), level * .01
+    lo, hi = iv_at_strike(s, level - h), iv_at_strike(s, level + h)
+    if not iv:
+        return None
+    slope = (hi - lo) / (2 * h) if lo and hi else 0
+    d2 = (math.log(s["fwd"] / level) - iv * iv * s["t"] / 2) / (iv * math.sqrt(s["t"]))
+    return min(100, max(0, 100 * (N.cdf(-d2) + level * N.pdf(d2) * math.sqrt(s["t"]) * slope)))
+
+
+def hedge(slices, spot):
+    """Executable cost: buy the put at the ask, sell the call at the bid."""
+    pool = [s for s in slices if 45 <= s["dte"] <= 200]
+    if not pool:
+        return None
+    s = min(pool, key=lambda x: abs(x["dte"] - 90))
+    puts = [k for k in s["p"] if .90 <= k / spot <= .98]
+    calls = [k for k in s["c"] if 1.05 <= k / spot <= 1.20]
+    if not puts:
+        return None
+    kp = min(puts, key=lambda k: abs(k / spot - .95))
+    out = {"dte": s["dte"], "put": kp, "put_cost_pct": _f(s["p"][kp][1] / spot * 100)}
+    if calls:
+        kc = min(calls, key=lambda k: abs(k / spot - 1.10))
+        out.update(call=kc, collar_cost_pct=_f((s["p"][kp][1] - s["c"][kc][0]) / spot * 100))
+    return out
+
+
+def analytics(tk, hist, spot, rate, today, earnings, stop, implied_vol, retry):
+    rv = rv_forecast(hist)
+    out = {"rv_fcst": _f(rv), "yz21": _f(yang_zhang(hist, 21))}
+    edte = (earnings - today).days if earnings else None
+    dated = sorted(((datetime.strptime(e, "%Y-%m-%d").date() - today).days, e)
+                   for e in (retry(lambda: tk.options) or ()))
+    dated = [x for x in dated if 7 <= x[0] <= 220]
+    if not dated:
+        return out
+    want = {min(dated, key=lambda x: abs(x[0] - d)) for d in (14, 30, 60, 90, 180)}
+    if edte is not None:
+        want |= set([x for x in dated if x[0] > edte][:2])
+    slices, call_oi, put_oi = [], 0, 0
+    for dte, exp in sorted(want):
+        try:
+            chain = retry(lambda: tk.option_chain(exp))
+            call_oi += float(chain.calls.openInterest.fillna(0).sum())
+            put_oi += float(chain.puts.openInterest.fillna(0).sum())
+            if s := build_slice(chain, spot, rate, dte, implied_vol):
+                slices.append(s)
+        except Exception as exc:
+            print(f"[WARN] analytics chain {exp}: {exc}")
+    out.update(call_oi=call_oi, put_oi=put_oi, expiries="|".join(e for _, e in sorted(want)))
+    if not slices:
+        return out
+    main = min(slices, key=lambda s: abs(s["dte"] - 30))
+    iv30, iv90 = constant_maturity(slices, 30), constant_maturity(slices, 90)
+    atm, put25, call25 = iv_at_strike(main, main["fwd"]), iv_at_delta(main, .75), iv_at_delta(main, .25)
+    spread = median(q[3] for q in main["pts"])
+    out.update(
+        iv30=_f(iv30), iv90=_f(iv90),
+        term=_f(iv30 - iv90) if iv30 and iv90 else None,
+        vrp=_f(iv30 - rv) if iv30 and rv else None,
+        rr25=_f((put25 - call25) * 100) if put25 and call25 else None,
+        fly25=_f(((put25 + call25) / 2 - atm) * 100) if put25 and call25 and atm else None,
+        event_move=_f(event_move(slices, edte)), earnings_dte=edte,
+        past_move=_f(past_earnings_move(tk, hist.Close)) if edte is not None else None,
+        p_below_stop=_f(prob_below(main, stop), 0) if stop else None,
+        horizon=main["dte"], hedge=hedge(slices, spot),
+        smile=[[_f(k / main["fwd"], 3), _f(v * 100, 1)] for k, v, _, _ in main["pts"]],
+        curve=[[s["dte"], _f(v * 100, 1)] for s in slices if (v := iv_at_strike(s, s["fwd"]))],
+        quality="A" if spread <= .15 else "B" if spread <= .35 else "C",
+    )
+    return out
+
+
+def load_analytics_history(conn, table):
+    """Earlier readings per ticker; empty before the column exists."""
+    out = {}
+    try:
+        for t, d, a in conn.execute(f"SELECT ticker, as_of, analytics FROM {table} "
+                                    "WHERE analytics IS NOT NULL AND as_of >= CURRENT_DATE - 400 "
+                                    "ORDER BY ticker, as_of"):
+            out.setdefault(t, []).append((d, a))
+    except Exception as exc:
+        print(f"[WARN] no analytics history: {exc}")
+    return out
+
+
+def enrich(rows, history, risk_budget):
+    """Add own-history context, then tighten size or hold back. Never loosens."""
+    for r in rows:
+        a = r.get("analytics")
+        if not a:
+            continue
+        past = [x for d, x in history.get(r["ticker"], []) if d < r["as_of"]]
+        for key in ("iv30", "rr25"):
+            own = [x[key] for x in past if x.get(key) is not None][-252:]
+            if a.get(key) is not None and len(own) >= 60:
+                a[f"{key}_pctile"] = _f(100 * sum(v < a[key] for v in own) / len(own), 0)
+        # OI totals are comparable only over the identical set of expiries.
+        if past and past[-1].get("expiries") == a.get("expiries"):
+            for key in ("call_oi", "put_oi"):
+                if past[-1].get(key):
+                    a[f"{key}_chg"] = _f((a[key] / past[-1][key] - 1) * 100, 1)
+        notes, days, jump = [], a.get("earnings_dte"), a.get("event_move")
+        soon = days is not None and days <= 30
+        iv, rv = a.get("iv30"), a.get("rv_fcst")
+        trusted = a.get("quality") in ("A", "B")
+        caps = []
+        if trusted and max(iv or 0, rv or 0) > 0:
+            caps.append(risk_budget / (max(iv or 0, rv or 0) * math.sqrt(30 / 365)) * 100)
+        if trusted and soon and jump:
+            caps.append(risk_budget / (BIG_EVENT_RATIO * jump) * 100)
+            if a.get("past_move") and jump >= BIG_EVENT_RATIO * a["past_move"]:
+                notes.append(f"options price a ±{jump:.0f}% earnings jump vs a ±{a['past_move']:.0f}% typical reaction")
+        if caps and r["max_position_pct"] is not None:
+            r["max_position_pct"] = round(min(r["max_position_pct"], *caps), 1)
+        if (trusted and not soon and iv and rv and iv >= RICH_RATIO * rv
+                and a.get("iv30_pctile", 0) >= RICH_PCTILE):
+            notes.append("30-day IV is extreme for this stock and well above forecast: find the catalyst")
+            if r["stance"] == "CANDIDATE":
+                r["stance"] = "CAUTION"
+        if notes:
+            r["reasons"] = "; ".join(filter(None, [r["reasons"], *notes]))
+
+
+def evaluate_vol(conn, table, fetch, hold=21):
+    """Did IV or the realised-vol blend better predict what followed?"""
+    errors, months = [], set()
+    for ticker, readings in load_analytics_history(conn, table).items():
+        try:
+            closes = fetch(ticker, "2y")["Close"]
+        except Exception as exc:
+            print(f"[WARN] {ticker}: {exc}")
+            continue
+        for d, a in {(d.year, d.month): (d, a) for d, a in readings}.values():
+            i = closes.index.searchsorted(pd.Timestamp(d), side="right") - 1
+            if i < 0 or i + hold >= len(closes) or not (a.get("iv30") and a.get("rv_fcst")):
+                continue
+            real = np.log(closes.iloc[i:i + hold + 1]).diff().std() * math.sqrt(252) * 100
+            errors.append((a["iv30"] - real, a["rv_fcst"] - real))
+            months.add((d.year, d.month))
+    if errors:
+        e = np.array(errors)
+        print(f"\nvolatility forecasts, {len(e)} reading(s), {len(months)} month(s), points")
+        for name, col in (("IV30", 0), ("realised blend", 1)):
+            print(f"  {name:<16}bias {e[:, col].mean():+.1f}  mean abs error {np.abs(e[:, col]).mean():.1f}")
+
+
 # ---------------------------------------------------------------- per ticker
 def analyze(symbol, meta, bench, rate) -> Optional[dict]:
     hist = daily_history(symbol)
@@ -441,6 +713,11 @@ def analyze(symbol, meta, bench, rate) -> Optional[dict]:
     except Exception as exc:  # keep the price read even if options fail
         print(f"[WARN] {symbol} options: {exc}")
         row["options_status"] = "error"
+    try:
+        row["analytics"] = analytics(tk, done, spot, rate, today, row["next_earnings_date"],
+                                        row["stop_ref"], implied_vol, with_retry)
+    except Exception as exc:
+        print(f"[WARN] {symbol} analytics: {exc}")
     return row
 
 
@@ -612,7 +889,8 @@ def save(conn, rows: list) -> None:
     """Upsert only. A failed run can never erase earlier results."""
     names = list(COLUMNS)
     updates = ", ".join(f"{n} = EXCLUDED.{n}" for n in names + ["scanned_at"])
-    rows = [{**r, "gex_profile": None if r["gex_profile"] is None else Jsonb(r["gex_profile"])}
+    rows = [{**r, "gex_profile": None if r["gex_profile"] is None else Jsonb(r["gex_profile"]),
+             "analytics": None if r["analytics"] is None else Jsonb(r["analytics"])}
             for r in rows]
     sql = (
         f"INSERT INTO {TABLE} AS t ({', '.join(names)}, scanned_at) "
@@ -665,6 +943,7 @@ def scan(conn, dry_run: bool) -> int:
     if not dry_run:
         ensure_table(conn)
     classify(rows, load_history(conn))
+    enrich(rows, load_analytics_history(conn, TABLE), RISK_BUDGET_PCT)
     if not dry_run:
         save(conn, rows)
 
@@ -768,6 +1047,7 @@ def evaluate(conn, hold: int = 21) -> int:
             print(f"  {name:<34}{band[col].astype(float).mean() * 100:5.1f}%")
         for side in ("below", "above"):
             print(f"  distance alone implies finishing {side}: {band[f'odds_{side}'].mean() * 100:.1f}%")
+    evaluate_vol(conn, TABLE, daily_history, hold)
     print("\nStocks in one sector move together, so n overstates the evidence. "
           "Treat under 12 months as anecdote.")
     return 0
